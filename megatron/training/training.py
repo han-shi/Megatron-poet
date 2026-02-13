@@ -1084,7 +1084,7 @@ def setup_model_and_optimizer(
         # set dense model related args in to global args before getting dense model
         args.num_experts = None
         args.expert_model_parallel_size = 1
-        args.ffn_hidden_size = moe_ffn_hidden_size * args.moe_upcycling_granularity 
+        args.ffn_hidden_size = moe_ffn_hidden_size * args.moe_upcycling_granularity
 
         # get dense model
         dense_model_for_upcycling = get_model(model_provider_func, model_type)
@@ -1174,6 +1174,10 @@ def setup_model_and_optimizer(
         print_rank_0("> converted checkpoint: %s -> %s." % (load_ckpt_format, args.ckpt_format))
         torch.distributed.barrier()
         exit()
+
+    # Setup stability monitors if enabled
+    from megatron.training.stability_utils import setup_stability_monitors
+    setup_stability_monitors(model, args)
 
     return model, optimizer, opt_param_scheduler
 
@@ -1572,6 +1576,12 @@ def training_log(
             log_string += f' num zeros: {num_zeros_in_grad} |'
         if params_norm is not None:
             log_string += f' params norm: {params_norm:.3f} |'
+        # Log stability monitoring metrics
+        from megatron.training.stability_utils import log_stability_metrics, get_stability_log_string
+        stability_metrics = log_stability_metrics(iteration, args, writer, wandb_writer)
+        stability_log_str = get_stability_log_string(stability_metrics)
+        if stability_log_str:
+            log_string += f' {stability_log_str} |'
         log_string += ' number of skipped iterations: {:3d} |'.format(
             total_loss_dict[skipped_iters_key]
         )
@@ -2111,6 +2121,11 @@ def train(
         # Run training step.
         args.curr_iteration = iteration
         ft_integration.on_training_step_start()
+
+        # Update stability monitors (enable/disable based on sampling frequency)
+        from megatron.training.stability_utils import update_stability_monitors
+        update_stability_monitors(iteration, args)
+
         (
             loss_dict,
             skipped_iter,
@@ -2491,7 +2506,7 @@ def evaluate_and_print_results(
         eval_iters = [args.eval_iters]
     else:
         eval_iters = args.eval_iters
-        
+
     if args.full_validation:
         assert len(eval_iters) == len(data_iterators)
 
@@ -2503,7 +2518,7 @@ def evaluate_and_print_results(
         torch.distributed.broadcast(eval_iters, 0)
         eval_iters = eval_iters.tolist()
         args.eval_iters = eval_iters[0] if not args.multiple_validation_sets else eval_iters
-    
+
     for index, (iterator, iterations) in enumerate(zip(data_iterators, eval_iters)):
         suffix = ""
         if args.multiple_validation_sets:
@@ -2620,7 +2635,7 @@ def build_train_valid_test_data_loaders(build_train_valid_test_datasets_provider
             build_train_valid_test_datasets_provider
         )
         valid_ds = [valid_ds] if not isinstance(valid_ds, list) else valid_ds
-        
+
         # Build dataloders.
         train_dataloader = build_pretraining_data_loader(train_ds, args.consumed_train_samples)
 
@@ -2692,7 +2707,7 @@ def build_train_valid_test_data_iterators(build_train_valid_test_datasets_provid
         train_data_iterator = None
 
     # when using full validation, we need to override eval iters with the correct
-    # number of iterations on tp rank 0 so that it can be distributed to the other 
+    # number of iterations on tp rank 0 so that it can be distributed to the other
     # ranks later
     if args.full_validation:
         if args.multiple_validation_sets:

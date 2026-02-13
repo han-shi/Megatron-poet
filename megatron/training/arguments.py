@@ -83,6 +83,7 @@ def add_megatron_arguments(parser: argparse.ArgumentParser):
     parser = _add_msc_args(parser)
     parser = _add_kitchen_quantization_arguments(parser)
     parser = _add_sft_args(parser)
+    parser = _add_stability_monitor_args(parser)
 
     return parser
 
@@ -160,7 +161,7 @@ def validate_model_config_args_from_heterogeneous_config(args):
     )
 
     n_kv_heads_in_group = [
-        config["attention"]["n_heads_in_group"] for config in hf_config_dict.block_configs 
+        config["attention"]["n_heads_in_group"] for config in hf_config_dict.block_configs
         if config["attention"]["n_heads_in_group"] is not None
     ]
     assert all(num == n_kv_heads_in_group[0] for num in n_kv_heads_in_group), "num query head must be consistent across all layers"
@@ -532,7 +533,7 @@ def validate_args(args, defaults={}):
 
                 assert num_layers % args.transformer_pipeline_model_parallel_size == 0, \
                     'Number of layers should be divisible by the pipeline-model-parallel size'
-    
+
     if args.virtual_pipeline_model_parallel_size is not None:
         if args.overlap_p2p_comm:
             assert args.pipeline_model_parallel_size > 1, \
@@ -1147,7 +1148,7 @@ def core_transformer_config_from_args(args, config_class=None):
 
     if args.multi_latent_attention:
         config_class = MLATransformerConfig
-    
+
     if args.heterogeneous_layers_config_path is not None:
         assert not args.multi_latent_attention, "Multi latent attention with heterogeneous layers is not supported."
         config_class = HeterogeneousTransformerConfig
@@ -2411,11 +2412,11 @@ def _add_distributed_args(parser):
                        'layer in the context of partition and placement for pipeline parallelism.')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
-    group.add_argument('--use-nccl-ub', action='store_true', dest='nccl_ub', 
+    group.add_argument('--use-nccl-ub', action='store_true', dest='nccl_ub',
                        help='Use the userbuffer registration for DP/FSDP communication buffers.'
                        'This option will reduce GPU SM usage for the DP/FSDP communication,'
                        'which is improving the performance of the overlapped computation.')
-    group.add_argument('--use-sharp', action='store_true', 
+    group.add_argument('--use-sharp', action='store_true',
                        help='Required to enable SHARP communication.')
     group.add_argument('--sharp-enabled-group', type=str, default=None,
                        choices=['dp', 'dp_replica'],
@@ -2921,9 +2922,9 @@ def _add_mla_args(parser):
 
 def _add_heterogeneous_args(parser):
     """
-    Heterogeneous models refer to transformer architectures where individual layers can differ 
+    Heterogeneous models refer to transformer architectures where individual layers can differ
     in configuration. Specifically:
-        - Attention or MLP layers can be replaced with either a linear layer or a no-op 
+        - Attention or MLP layers can be replaced with either a linear layer or a no-op
         - MLP intermediate dimensions can vary between layers
     We use the format of the HuggingFace config files in llama nemotron models to define the architecture.
     For example, https://huggingface.co/nvidia/Llama-3_3-Nemotron-Super-49B-v1/resolve/main/config.json
@@ -3076,6 +3077,56 @@ def _add_kitchen_quantization_arguments(parser: argparse.ArgumentParser):
 def _add_sft_args(parser):
     group = parser.add_argument_group(title='sft')
     group.add_argument('--sft', action="store_true", help='Megatron SFT training')
-    group.add_argument('--sft-tokenizer-prompt-format', type=str, default="nemotron-h-aligned", 
+    group.add_argument('--sft-tokenizer-prompt-format', type=str, default="nemotron-h-aligned",
                        help='SFT prompt format.')
+    return parser
+
+
+def _add_stability_monitor_args(parser):
+    """Add stability monitoring arguments."""
+    group = parser.add_argument_group(title='stability monitoring')
+
+    # Transformer Stats Monitor
+    group.add_argument('--enable-transformer-stats-monitor', action='store_true',
+                       help='Enable transformer stats monitoring. Tracks residual '
+                       'velocity, cosine similarity, and variance growth across layers.')
+
+    # Attention Stats Monitor
+    group.add_argument('--enable-attention-stats-monitor', action='store_true',
+                       help='Enable attention stats monitoring. Tracks attention '
+                       'output characteristics using proxy metrics.')
+
+    # Input Token Monitor
+    group.add_argument('--enable-input-token-monitor', action='store_true',
+                       help='Enable input token monitoring. Tracks entropy and stats '
+                       'of input token distribution.')
+
+    # Common settings
+    group.add_argument('--stability-monitor-freq', type=int, default=100,
+                       help='Frequency of stability metric computation (in training steps).')
+
+    group.add_argument('--stability-monitor-sample-tokens', type=int, default=256,
+                       help='Number of tokens to sample for metric computation.')
+
+    group.add_argument('--stability-log-per-layer', action='store_true',
+                       help='Log per-layer metrics in addition to aggregated metrics. '
+                       'This can be verbose for models with many layers.')
+    group.add_argument('--stability-monitor-debug', action='store_true',
+                       help='Enable debug prints for stability monitor internals.')
+
+    # Anomaly thresholds for monitors
+    group.add_argument('--check-stability-anomalies', action='store_true',
+                       help='Check for all anomalies from enabled monitors during training.')
+
+    group.add_argument('--stability-velocity-threshold', type=float, default=1.5,
+                       help='Warning threshold for feature velocity. '
+                       'Values above this indicate large residual updates.')
+
+    group.add_argument('--stability-cos-sim-threshold', type=float, default=0.5,
+                       help='Warning threshold for cosine similarity. '
+                       'Values below this indicate trajectory disruption.')
+
+    group.add_argument('--stability-var-growth-threshold', type=float, default=2.0,
+                       help='Warning threshold for variance growth. '
+                       'Values above this indicate potential variance explosion.')
     return parser
