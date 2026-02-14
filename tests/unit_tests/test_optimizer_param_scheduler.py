@@ -249,3 +249,49 @@ def test_load_state_dict(mock_optimizer):
     assert scheduler.end_wd == 0.2
     assert scheduler.wd_incr_steps == 500
     assert scheduler.wd_incr_style == 'cosine'
+
+
+def test_get_lr_step_decay(mock_optimizer):
+    """Test step decay style with DeepSeek-like schedule (80%→0.316, 90%→0.1)."""
+    scheduler = OptimizerParamScheduler(
+        optimizer=mock_optimizer,
+        init_lr=0.0,
+        max_lr=0.1,
+        min_lr=0.0,
+        lr_warmup_steps=100,
+        lr_decay_steps=1000,
+        lr_decay_style='step',
+        start_wd=0.0,
+        end_wd=0.0,
+        wd_incr_steps=1000,
+        wd_incr_style='constant',
+        lr_decay_step_ratio=[0.8, 0.9],
+        lr_decay_step_coeff=[0.316, 0.1],
+    )
+
+    param_group = {'max_lr': 0.1, 'min_lr': 0.0}
+
+    # During warmup (step 50 of 100 warmup steps)
+    scheduler.step(50)
+    lr = scheduler.get_lr(param_group)
+    assert math.isclose(lr, 0.05, rel_tol=1e-5), f"Warmup: expected 0.05, got {lr}"
+
+    # Stable phase (step 500, progress=0.5 < 0.8)
+    scheduler.step(450)
+    lr = scheduler.get_lr(param_group)
+    assert math.isclose(lr, 0.1, rel_tol=1e-5), f"Stable: expected 0.1, got {lr}"
+
+    # First step (step 800, progress=0.8 >= 0.8)
+    scheduler.step(300)
+    lr = scheduler.get_lr(param_group)
+    assert math.isclose(lr, 0.0316, rel_tol=1e-5), f"Step1: expected 0.0316, got {lr}"
+
+    # Second step (step 950, progress=0.95 >= 0.9)
+    scheduler.step(150)
+    lr = scheduler.get_lr(param_group)
+    assert math.isclose(lr, 0.01, rel_tol=1e-5), f"Step2: expected 0.01, got {lr}"
+
+    # Past lr_decay_steps (step 1001 > 1000) → min_lr
+    scheduler.step(51)
+    lr = scheduler.get_lr(param_group)
+    assert math.isclose(lr, 0.0, abs_tol=1e-10), f"Past decay: expected 0.0, got {lr}"

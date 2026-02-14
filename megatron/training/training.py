@@ -1026,6 +1026,8 @@ def get_optimizer_param_scheduler(optimizer):
         override_opt_param_scheduler=args.override_opt_param_scheduler,
         wsd_decay_steps=wsd_decay_steps,
         lr_wsd_decay_style=args.lr_wsd_decay_style,
+        lr_decay_step_ratio=args.lr_decay_step_ratio,
+        lr_decay_step_coeff=args.lr_decay_step_coeff,
     )
 
     return opt_param_scheduler

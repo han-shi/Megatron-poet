@@ -2094,7 +2094,7 @@ def _add_learning_rate_args(parser):
                        'and initial warmup, the learning rate at each '
                        'iteration would be different.')
     group.add_argument('--lr-decay-style', type=str, default='linear',
-                       choices=['constant', 'linear', 'cosine', 'inverse-square-root', 'WSD'],
+                       choices=['constant', 'linear', 'cosine', 'inverse-square-root', 'WSD', 'step'],
                        help='Learning rate decay function.')
     group.add_argument('--lr-wsd-decay-style', type=str, default='exponential',
                        choices=['exponential', 'linear', 'cosine', 'minus_sqrt'],
@@ -2109,6 +2109,16 @@ def _add_learning_rate_args(parser):
                        help='number of samples for the annealing phase in the wsd schedule')
     group.add_argument('--lr-wsd-decay-iters', type=int, default=None,
                        help='number of iterations for the annealing phase in the wsd schedule')
+    group.add_argument('--lr-decay-step-ratio', nargs='+', type=float, default=None,
+                       help='List of training progress ratios (0~1) at which '
+                       'lr steps down. Must be sorted ascending. '
+                       'Used with --lr-decay-style step. '
+                       'Example: --lr-decay-step-ratio 0.8 0.9')
+    group.add_argument('--lr-decay-step-coeff', nargs='+', type=float, default=None,
+                       help='List of lr coefficient values at each step point. '
+                       'len must equal len of --lr-decay-step-ratio. '
+                       'Used with --lr-decay-style step. '
+                       'Example: --lr-decay-step-coeff 0.316 0.1')
     group.add_argument('--lr-warmup-fraction', type=float, default=None,
                        help='fraction of lr-warmup-(iters/samples) to use '
                        'for warmup (as a float)')
