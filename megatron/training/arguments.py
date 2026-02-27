@@ -2637,6 +2637,13 @@ def _add_data_args(parser):
                        help='Path to cache index files when using s3 or msc dataloader')
     group.add_argument('--mid-level-dataset-surplus', type=float, default=0.005,
                        help='The sample surplus to build for the mid-level datasets(s)')
+    group.add_argument(
+        '--simple-dataset',
+        action='store_true',
+        dest='simple_dataset',
+        help='Use the simple GPT dataset pipeline: concatenate datasets in listed order without '
+             'blending/shuffling and validate each sample length against --seq-length + 1.'
+    )
     return parser
 
 

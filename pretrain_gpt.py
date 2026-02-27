@@ -18,6 +18,7 @@ from megatron.core import mpu
 from megatron.core.enums import ModelType
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
+from megatron.core.datasets.simple_dataset import SimpleBlendedMegatronDatasetBuilder, SimpleGPTDataset
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.gpt.gpt_layer_specs import (
@@ -60,12 +61,12 @@ stimer = StragglerDetector()
 
 def _get_transformer_layer_spec(use_te, config):
     """Get transformer layer specification based on configuration.
-    
+
     Args:
         use_te (bool): Whether to use Transformer Engine
         args: Training arguments
         config: Model configuration
-        
+
     Returns:
         transformer_layer_spec: The transformer layer specification
     """
@@ -371,12 +372,18 @@ def train_valid_test_datasets_provider(train_val_test_num_samples):
     else:
         if args.mock_data:
             dataset_type = MockGPTDataset
+        elif args.simple_dataset:
+            dataset_type = SimpleGPTDataset
         else:
             dataset_type = GPTDataset
 
     print_rank_0("> building train, validation, and test datasets for GPT ...")
 
-    train_ds, valid_ds, test_ds = BlendedMegatronDatasetBuilder(
+    if args.simple_dataset:
+        builder = SimpleBlendedMegatronDatasetBuilder
+    else:
+        builder = BlendedMegatronDatasetBuilder
+    train_ds, valid_ds, test_ds = builder(
         dataset_type, train_val_test_num_samples, is_dataset_built_on_rank, config
     ).build()
 
