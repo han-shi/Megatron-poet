@@ -15,6 +15,7 @@ from megatron.core.transformer.moe.moe_utils import (
     compute_routing_scores_for_aux_loss,
     router_gating_linear,
     save_to_aux_losses_tracker,
+    save_tokens_per_expert_for_max_vio,
     sinkhorn,
     switch_load_balancing_loss_func,
     topk_routing_with_score_function,
@@ -144,11 +145,12 @@ class TopKRouter(Router):
 
         self.enable_expert_bias = self.config.moe_router_enable_expert_bias
         if self.enable_expert_bias:
-            self.register_buffer(
-                'local_tokens_per_expert',
-                torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
-                persistent=False,
-            )
+            self.local_tokens_per_expert = torch.zeros(self.config.num_moe_experts, dtype=torch.int32,device=torch.cuda.current_device())
+            # self.register_buffer(
+            #     'local_tokens_per_expert',
+            #     torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
+            #     persistent=False,
+            # )
             self.register_buffer(
                 'expert_bias', torch.zeros(self.config.num_moe_experts, dtype=torch.float32)
             )
@@ -446,6 +448,20 @@ class TopKRouter(Router):
         if self.enable_expert_bias and torch.is_grad_enabled():
             with torch.no_grad():
                 self.local_tokens_per_expert += routing_map.sum(dim=0)
+        elif torch.is_grad_enabled():
+            # When expert_bias is disabled, independently accumulate tokens_per_expert
+            # for MaxVio monitoring. When expert_bias is enabled, MaxVio piggybacks on
+            # local_tokens_per_expert via _update_router_expert_bias in finalize_model_grads.
+            with torch.no_grad():
+                num_layers = self.config.num_layers
+                if self.config.mtp_num_layers is not None:
+                    num_layers += self.config.mtp_num_layers
+                save_tokens_per_expert_for_max_vio(
+                    routing_map.sum(dim=0),
+                    self.layer_number,
+                    num_layers,
+                    self.config.num_moe_experts,
+                )
 
         return probs, routing_map
 
