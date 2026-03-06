@@ -118,6 +118,7 @@ def switch_load_balancing_loss_func(
 def z_loss_func(logits, z_loss_coeff):
     """Encourages the router's logits to remain small to enhance stability.
     Please refer to the ST-MoE paper (https://arxiv.org/pdf/2202.08906.pdf) for details.
+    Use our modify version.
 
     Args:
         logits (torch.Tensor): The logits of the router.
@@ -125,8 +126,9 @@ def z_loss_func(logits, z_loss_coeff):
     Returns:
         torch.Tensor: The logits after applying the z-loss.
     """
-
-    z_loss = torch.mean(torch.square(torch.logsumexp(logits, dim=-1))) * z_loss_coeff
+    num_experts = logits.shape[1]
+    mean_value = torch.log(torch.full((), num_experts, dtype=logits.dtype, device=logits.device))
+    z_loss = torch.mean(torch.square(torch.logsumexp(logits, dim=-1) - mean_value)) * z_loss_coeff
     return z_loss
 
 
