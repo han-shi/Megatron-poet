@@ -1489,6 +1489,17 @@ def _add_network_size_args(parser):
                        action='store_true',
                        help='If set, use original BERT residula connection '
                        'ordering.')
+    group.add_argument('--use-sandwich-norm', action='store_true',
+                       help='Add post-layernorm after attn/mlp output before '
+                       'residual connection (sandwich norm).')
+    group.add_argument('--attn-pre-norm-scale', type=float, default=1.0,
+                       help='Scale for attn pre-layernorm weight init.')
+    group.add_argument('--attn-post-norm-scale', type=float, default=1.0,
+                       help='Scale for attn post-layernorm weight init.')
+    group.add_argument('--ffn-pre-norm-scale', type=float, default=1.0,
+                       help='Scale for ffn pre-layernorm weight init.')
+    group.add_argument('--ffn-post-norm-scale', type=float, default=1.0,
+                       help='Scale for ffn post-layernorm weight init.')
     group.add_argument('--openai-gelu', action='store_true',
                        help='Use OpenAIs GeLU implementation. This option'
                        'should not be used unless for backward compatibility'
