@@ -457,9 +457,23 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
 
         # Apply norm weight initialization scale
         if self.config.attn_pre_norm_scale != 1.0:
-            self.input_layernorm.weight.data.mul_(self.config.attn_pre_norm_scale)
+            if not isinstance(self.input_layernorm, IdentityOp):
+                self.input_layernorm.weight.data.mul_(self.config.attn_pre_norm_scale)
+            elif hasattr(self.self_attention, 'linear_qkv') and hasattr(
+                self.self_attention.linear_qkv, 'layer_norm_weight'
+            ):
+                self.self_attention.linear_qkv.layer_norm_weight.data.mul_(
+                    self.config.attn_pre_norm_scale
+                )
         if self.config.ffn_pre_norm_scale != 1.0:
-            self.pre_mlp_layernorm.weight.data.mul_(self.config.ffn_pre_norm_scale)
+            if not isinstance(self.pre_mlp_layernorm, IdentityOp):
+                self.pre_mlp_layernorm.weight.data.mul_(self.config.ffn_pre_norm_scale)
+            elif hasattr(self.mlp, 'linear_fc1') and hasattr(
+                self.mlp.linear_fc1, 'layer_norm_weight'
+            ):
+                self.mlp.linear_fc1.layer_norm_weight.data.mul_(
+                    self.config.ffn_pre_norm_scale
+                )
         if self.config.use_sandwich_norm:
             if self.config.attn_post_norm_scale != 1.0:
                 self.post_self_attn_layernorm.weight.data.mul_(self.config.attn_post_norm_scale)
