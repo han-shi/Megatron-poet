@@ -401,6 +401,9 @@ class TopKRouter(Router):
         seq_length, bsz = logits.shape[:2]
         logits = logits.view(-1, self.config.num_moe_experts)
 
+        if getattr(self, '_monitor_enabled', False):
+            self._routing_logits = logits.detach()
+
         # Apply Z-Loss
         logits = self.apply_z_loss(logits)
 
