@@ -26,7 +26,7 @@ export NCCL_MIN_NCHANNELS=4  # Increase NCCL channels # optim0129
 # Distributed Training Setup
 # ==============================================================================
 GPUS_PER_NODE=8
-NUM_NODES=${1:-4}
+NUM_NODES=${HOST_NUM:-1}
 MASTER_ADDR=${MASTER_ADDR:-localhost}
 MASTER_PORT=${MASTER_PORT:-6000}
 NODE_RANK=${NODE_RANK:-0}
@@ -61,7 +61,12 @@ MIN_LR=7e-6
 
 ## main dir
 MAIN_DIR=/public/Workspace ## ??
-SAVE_DIR=$MAIN_DIR/baseline_sandwich ## ??
+SAVE_DIR=""
+
+if [ -z "$SAVE_DIR" ]; then
+    echo "Error: SAVE_DIR is not set." >&2
+    exit 1
+fi
 
 ## data and tokenizer
 DATA_NAME=dolma3-Shuffle-Stack-part0 ## ??
