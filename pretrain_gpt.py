@@ -196,6 +196,9 @@ def model_provider(
             vp_stage=vp_stage,
         )
 
+    if torch.distributed.get_rank() == 0:
+        print(model)
+
     return model
 
 
