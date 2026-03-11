@@ -34,6 +34,22 @@ from megatron.core.utils import (
 logger = logging.getLogger(__name__)
 
 
+def _get_sandwich_norm_impl():
+    """Lazy import to avoid circular dependency at module load time."""
+    try:
+        from megatron.core.extensions.transformer_engine import TENorm
+
+        return TENorm
+    except ImportError:
+        logger.warning(
+            "TENorm import failed, falling back to WrappedTorchNorm for sandwich post norms. "
+            "This may fail if persist_layer_norm or sequence_parallel is enabled."
+        )
+        from megatron.core.transformer.torch_norm import WrappedTorchNorm
+
+        return WrappedTorchNorm
+
+
 def get_transformer_layer_offset(config: TransformerConfig, vp_stage: Optional[int] = None):
     """Get the index offset of current pipeline stage, given the level of pipelining."""
     pipeline_rank = parallel_state.get_pipeline_model_parallel_rank()
@@ -341,8 +357,8 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
 
         # [Module 3.5: Post SelfAttention Sandwich Norm]
         if self.config.use_sandwich_norm:
-            self.post_self_attn_layernorm = build_module(
-                submodules.input_layernorm,
+            SandwichNormImpl = _get_sandwich_norm_impl()
+            self.post_self_attn_layernorm = SandwichNormImpl(
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
@@ -413,8 +429,8 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
 
         # [Module 9.5: Post MLP Sandwich Norm]
         if self.config.use_sandwich_norm:
-            self.post_mlp_layernorm = build_module(
-                submodules.input_layernorm,
+            SandwichNormImpl = _get_sandwich_norm_impl()
+            self.post_mlp_layernorm = SandwichNormImpl(
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
