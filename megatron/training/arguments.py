@@ -84,6 +84,7 @@ def add_megatron_arguments(parser: argparse.ArgumentParser):
     parser = _add_kitchen_quantization_arguments(parser)
     parser = _add_sft_args(parser)
     parser = _add_stability_monitor_args(parser)
+    parser = _add_monitor_args(parser)
 
     return parser
 
@@ -781,6 +782,11 @@ def validate_args(args, defaults={}):
         if args.save_retain_interval is not None:
             assert args.save_retain_interval > 0
             assert args.save_retain_interval % args.save_interval == 0
+    if args.enable_monitor:
+        assert args.save is not None, (
+            "When using --enable-monitor, the --save option must be specified "
+            "so monitor outputs can be persisted."
+        )
     # Mixed precision checks.
     if args.fp16_lm_cross_entropy:
         assert args.fp16, 'lm cross entropy in fp16 only support in fp16 mode.'
@@ -891,6 +897,13 @@ def validate_args(args, defaults={}):
     # Keep the 'add bias' args in sync; add_qkv_bias is more targeted.
     if args.add_bias_linear:
         args.add_qkv_bias = True
+    if args.use_sandwich_norm and args.add_bias_linear:
+        warn_rank_0(
+            "Using --use-sandwich-norm without --disable-bias-linear can change sandwich-norm behavior "
+            "because output bias is added after the post-norm path. "
+            "Recommended: set --disable-bias-linear.",
+            args.rank,
+        )
 
     # Retro checks.
     if args.retro_add_retriever:
@@ -1489,6 +1502,17 @@ def _add_network_size_args(parser):
                        action='store_true',
                        help='If set, use original BERT residula connection '
                        'ordering.')
+    group.add_argument('--use-sandwich-norm', action='store_true',
+                       help='Add post-layernorm after attn/mlp output before '
+                       'residual connection (sandwich norm).')
+    group.add_argument('--attn-pre-norm-scale', type=float, default=1.0,
+                       help='Scale for attn pre-layernorm weight init.')
+    group.add_argument('--attn-post-norm-scale', type=float, default=1.0,
+                       help='Scale for attn post-layernorm weight init.')
+    group.add_argument('--ffn-pre-norm-scale', type=float, default=1.0,
+                       help='Scale for ffn pre-layernorm weight init.')
+    group.add_argument('--ffn-post-norm-scale', type=float, default=1.0,
+                       help='Scale for ffn post-layernorm weight init.')
     group.add_argument('--openai-gelu', action='store_true',
                        help='Use OpenAIs GeLU implementation. This option'
                        'should not be used unless for backward compatibility'
@@ -3146,4 +3170,21 @@ def _add_stability_monitor_args(parser):
     group.add_argument('--stability-var-growth-threshold', type=float, default=2.0,
                        help='Warning threshold for variance growth. '
                        'Values above this indicate potential variance explosion.')
+    return parser
+
+
+def _add_monitor_args(parser):
+    """Add parameter/gradient/activation monitoring arguments."""
+    group = parser.add_argument_group(title='training monitor')
+
+    group.add_argument('--enable-monitor', action='store_true', default=False,
+                       help='Enable parameter, gradient and activation monitoring.')
+    group.add_argument('--monitor-interval', type=int, default=None,
+                       help='Monitoring interval in training iterations. '
+                       'Defaults to save-interval if not specified.')
+    group.add_argument('--monitor-values', type=str, default='mean,std,top1,top10%',
+                       help='Comma-separated list of statistics to monitor. '
+                       'Supported: mean, std, top1, top10%%.')
+    group.add_argument('--monitor-log', action='store_true', default=False,
+                       help='Print monitoring statistics to stdout via print_rank_0.')
     return parser

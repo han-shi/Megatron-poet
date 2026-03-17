@@ -21,7 +21,7 @@ from megatron.core.pipeline_parallel.utils import (
 from megatron.core.process_groups_config import GradFinalizeProcessGroups
 
 from .. import parallel_state
-from ..transformer.moe.moe_utils import get_updated_expert_bias
+from ..transformer.moe.moe_utils import get_updated_expert_bias, save_reduced_tokens_for_max_vio
 from ..transformer.transformer_config import TransformerConfig
 from ..utils import (
     get_attr_wrapped_model,
@@ -270,15 +270,19 @@ def _allreduce_position_embedding_grads(
 def _update_router_expert_bias(model: List[torch.nn.Module], config: TransformerConfig):
     """
     Update the expert bias of the router for a global batch.
-    This requires all-reduce of local_tokens_per_expert across TPxCPxDP ranks
+    This requires all-reduce of local_tokens_per_expert across TPxCPxDP ranks.
+    Also saves the all-reduced tokens_per_expert for MaxVio metric computation,
+    avoiding a redundant all-reduce in the logging path.
     """
     tokens_per_expert_list = []
     expert_bias_list = []
+    layer_number_list = []
     for model_chunk in model:
         for module in get_attr_wrapped_model(model_chunk, 'modules')():
             if hasattr(module, 'expert_bias'):
                 tokens_per_expert_list.append(module.local_tokens_per_expert)
                 expert_bias_list.append(module.expert_bias)
+                layer_number_list.append(module.layer_number)
     # For hybrid models with both MoE and Dense layers, this list can be empty.
     if len(expert_bias_list) == 0:
         return
@@ -286,6 +290,15 @@ def _update_router_expert_bias(model: List[torch.nn.Module], config: Transformer
     stacked_expert_bias = torch.stack(expert_bias_list, dim=0)
     stacked_updated_expert_bias = get_updated_expert_bias(
         stacked_tokens_per_expert, stacked_expert_bias, config.moe_router_bias_update_rate
+    )
+
+    # Piggyback on the already TP×CP×DP all-reduced stacked_tokens_per_expert
+    # to save for MaxVio computation, avoiding a second all-reduce.
+    num_layers = config.num_layers
+    if getattr(config, 'mtp_num_layers', None) is not None:
+        num_layers += config.mtp_num_layers
+    save_reduced_tokens_for_max_vio(
+        stacked_tokens_per_expert, layer_number_list, num_layers, config.num_moe_experts
     )
 
     for tokens_per_expert, expert_bias, updated_expert_bias in zip(

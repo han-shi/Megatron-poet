@@ -34,6 +34,22 @@ from megatron.core.utils import (
 logger = logging.getLogger(__name__)
 
 
+def _get_sandwich_norm_impl():
+    """Lazy import to avoid circular dependency at module load time."""
+    try:
+        from megatron.core.extensions.transformer_engine import TENorm
+
+        return TENorm
+    except ImportError:
+        logger.warning(
+            "TENorm import failed, falling back to WrappedTorchNorm for sandwich post norms. "
+            "This may fail if persist_layer_norm or sequence_parallel is enabled."
+        )
+        from megatron.core.transformer.torch_norm import WrappedTorchNorm
+
+        return WrappedTorchNorm
+
+
 def get_transformer_layer_offset(config: TransformerConfig, vp_stage: Optional[int] = None):
     """Get the index offset of current pipeline stage, given the level of pipelining."""
     pipeline_rank = parallel_state.get_pipeline_model_parallel_rank()
@@ -233,6 +249,9 @@ class TransformerLayerSubmodules:
     mlp: Union[ModuleSpec, type] = IdentityOp
     mlp_bda: Union[ModuleSpec, type] = IdentityFuncOp
 
+    post_self_attn_layernorm: Union[ModuleSpec, type] = IdentityOp
+    post_mlp_layernorm: Union[ModuleSpec, type] = IdentityOp
+
     # Mapping for sharded tensor keys to be applied in `sharded_state_dict` method
     sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
 
@@ -336,6 +355,15 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
         # [Module 3: BiasDropoutFusion]
         self.self_attn_bda = build_module(submodules.self_attn_bda)
 
+        # [Module 3.5: Post SelfAttention Sandwich Norm]
+        if self.config.use_sandwich_norm:
+            sandwich_norm_cls = _get_sandwich_norm_impl()
+            self.post_self_attn_layernorm = sandwich_norm_cls(
+                config=self.config,
+                hidden_size=self.config.hidden_size,
+                eps=self.config.layernorm_epsilon,
+            )
+
         # [Module 4: Post SelfAttention] Optional Layernorm after self-attn
         self.pre_cross_attn_layernorm = build_module(
             submodules.pre_cross_attn_layernorm,
@@ -399,6 +427,15 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
         # [Module 9: BiasDropoutFusion]
         self.mlp_bda = build_module(submodules.mlp_bda)
 
+        # [Module 9.5: Post MLP Sandwich Norm]
+        if self.config.use_sandwich_norm:
+            sandwich_norm_cls = _get_sandwich_norm_impl()
+            self.post_mlp_layernorm = sandwich_norm_cls(
+                config=self.config,
+                hidden_size=self.config.hidden_size,
+                eps=self.config.layernorm_epsilon,
+            )
+
         self.recompute_input_layernorm = False
         self.recompute_pre_mlp_layernorm = False
         self.recompute_mlp = False
@@ -433,6 +470,31 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
         # use_nvfuser = TORCH_MAJOR > 1 or (TORCH_MAJOR == 1 and TORCH_MINOR >= 10)
         # self.bias_dropout_add_exec_handler = nullcontext if use_nvfuser else torch.enable_grad
         self.bias_dropout_add_exec_handler = torch.enable_grad
+
+        # Apply norm weight initialization scale
+        if self.config.attn_pre_norm_scale != 1.0:
+            if not isinstance(self.input_layernorm, IdentityOp):
+                self.input_layernorm.weight.data.mul_(self.config.attn_pre_norm_scale)
+            elif hasattr(self.self_attention, 'linear_qkv') and hasattr(
+                self.self_attention.linear_qkv, 'layer_norm_weight'
+            ):
+                self.self_attention.linear_qkv.layer_norm_weight.data.mul_(
+                    self.config.attn_pre_norm_scale
+                )
+        if self.config.ffn_pre_norm_scale != 1.0:
+            if not isinstance(self.pre_mlp_layernorm, IdentityOp):
+                self.pre_mlp_layernorm.weight.data.mul_(self.config.ffn_pre_norm_scale)
+            elif hasattr(self.mlp, 'linear_fc1') and hasattr(
+                self.mlp.linear_fc1, 'layer_norm_weight'
+            ):
+                self.mlp.linear_fc1.layer_norm_weight.data.mul_(
+                    self.config.ffn_pre_norm_scale
+                )
+        if self.config.use_sandwich_norm:
+            if self.config.attn_post_norm_scale != 1.0:
+                self.post_self_attn_layernorm.weight.data.mul_(self.config.attn_post_norm_scale)
+            if self.config.ffn_post_norm_scale != 1.0:
+                self.post_mlp_layernorm.weight.data.mul_(self.config.ffn_post_norm_scale)
 
     @staticmethod
     def _get_layer_offset(config: TransformerConfig):
@@ -534,6 +596,11 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
             self.input_layernorm_checkpoint.discard_output_and_register_recompute(
                 attention_output_with_bias[0]
             )
+
+        if self.config.use_sandwich_norm:
+            attn_out = attention_output_with_bias[0]
+            attn_out = self.post_self_attn_layernorm(attn_out)
+            attention_output_with_bias = (attn_out, attention_output_with_bias[1])
 
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
@@ -642,6 +709,11 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
                 mlp_output_with_bias[0]
             )
         nvtx_range_pop(suffix="mlp")
+
+        if self.config.use_sandwich_norm:
+            mlp_out = mlp_output_with_bias[0]
+            mlp_out = self.post_mlp_layernorm(mlp_out)
+            mlp_output_with_bias = (mlp_out, mlp_output_with_bias[1])
 
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
