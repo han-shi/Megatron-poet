@@ -138,6 +138,21 @@ class TransformerConfig(ModelParallelConfig):
     """If set to True, the LayerNorm is adjusted to center the gamma values around 0. This improves
     numerical stability."""
 
+    use_sandwich_norm: bool = False
+    """If True, add post-layernorm after attn/mlp output, before residual connection."""
+
+    attn_pre_norm_scale: float = 1.0
+    """Scale factor for attn pre-layernorm (input_layernorm) weight initialization."""
+
+    attn_post_norm_scale: float = 1.0
+    """Scale factor for attn post-layernorm weight initialization. Only used with sandwich norm."""
+
+    ffn_pre_norm_scale: float = 1.0
+    """Scale factor for ffn pre-layernorm (pre_mlp_layernorm) weight initialization."""
+
+    ffn_post_norm_scale: float = 1.0
+    """Scale factor for ffn post-layernorm weight initialization. Only used with sandwich norm."""
+
     add_bias_linear: bool = True
     """Include a bias term in all linear layers (QKV projections, after core attention, and two in
     MLP layer)."""

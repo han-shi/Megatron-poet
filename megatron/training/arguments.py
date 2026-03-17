@@ -891,6 +891,13 @@ def validate_args(args, defaults={}):
     # Keep the 'add bias' args in sync; add_qkv_bias is more targeted.
     if args.add_bias_linear:
         args.add_qkv_bias = True
+    if args.use_sandwich_norm and args.add_bias_linear:
+        warn_rank_0(
+            "Using --use-sandwich-norm without --disable-bias-linear can change sandwich-norm behavior "
+            "because output bias is added after the post-norm path. "
+            "Recommended: set --disable-bias-linear.",
+            args.rank,
+        )
 
     # Retro checks.
     if args.retro_add_retriever:
@@ -1489,6 +1496,17 @@ def _add_network_size_args(parser):
                        action='store_true',
                        help='If set, use original BERT residula connection '
                        'ordering.')
+    group.add_argument('--use-sandwich-norm', action='store_true',
+                       help='Add post-layernorm after attn/mlp output before '
+                       'residual connection (sandwich norm).')
+    group.add_argument('--attn-pre-norm-scale', type=float, default=1.0,
+                       help='Scale for attn pre-layernorm weight init.')
+    group.add_argument('--attn-post-norm-scale', type=float, default=1.0,
+                       help='Scale for attn post-layernorm weight init.')
+    group.add_argument('--ffn-pre-norm-scale', type=float, default=1.0,
+                       help='Scale for ffn pre-layernorm weight init.')
+    group.add_argument('--ffn-post-norm-scale', type=float, default=1.0,
+                       help='Scale for ffn post-layernorm weight init.')
     group.add_argument('--openai-gelu', action='store_true',
                        help='Use OpenAIs GeLU implementation. This option'
                        'should not be used unless for backward compatibility'
