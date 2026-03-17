@@ -15,6 +15,7 @@ from megatron.core.transformer.moe.moe_utils import (
     compute_routing_scores_for_aux_loss,
     router_gating_linear,
     save_to_aux_losses_tracker,
+    save_tokens_per_expert_for_max_vio,
     sinkhorn,
     switch_load_balancing_loss_func,
     topk_routing_with_score_function,
@@ -146,7 +147,7 @@ class TopKRouter(Router):
         if self.enable_expert_bias:
             self.register_buffer(
                 'local_tokens_per_expert',
-                torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
+                torch.zeros(self.config.num_moe_experts, dtype=torch.int32),
                 persistent=False,
             )
             self.register_buffer(
@@ -400,6 +401,9 @@ class TopKRouter(Router):
         seq_length, bsz = logits.shape[:2]
         logits = logits.view(-1, self.config.num_moe_experts)
 
+        if getattr(self, '_monitor_enabled', False):
+            self._routing_logits = logits.detach()
+
         # Apply Z-Loss
         logits = self.apply_z_loss(logits)
 
@@ -446,6 +450,20 @@ class TopKRouter(Router):
         if self.enable_expert_bias and torch.is_grad_enabled():
             with torch.no_grad():
                 self.local_tokens_per_expert += routing_map.sum(dim=0)
+        elif torch.is_grad_enabled():
+            # When expert_bias is disabled, independently accumulate tokens_per_expert
+            # for MaxVio monitoring. When expert_bias is enabled, MaxVio piggybacks on
+            # local_tokens_per_expert via _update_router_expert_bias in finalize_model_grads.
+            with torch.no_grad():
+                num_layers = self.config.num_layers
+                if self.config.mtp_num_layers is not None:
+                    num_layers += self.config.mtp_num_layers
+                save_tokens_per_expert_for_max_vio(
+                    routing_map.sum(dim=0),
+                    self.layer_number,
+                    num_layers,
+                    self.config.num_moe_experts,
+                )
 
         return probs, routing_map
 
