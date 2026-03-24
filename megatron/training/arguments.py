@@ -1501,6 +1501,21 @@ def _add_network_size_args(parser):
                        help='Scale for ffn pre-layernorm weight init.')
     group.add_argument('--ffn-post-norm-scale', type=float, default=1.0,
                        help='Scale for ffn post-layernorm weight init.')
+    # Native Sparse Attention (NSA)
+    group.add_argument('--use-native-sparse-attention', action='store_true',
+                       help='Use Native Sparse Attention (NSA) with compressed '
+                       'attention for long-context models.')
+    group.add_argument('--nsa-compress-block-size', type=int, default=64,
+                       help='Block size for coarse-grained token compression in NSA.')
+    group.add_argument('--nsa-compress-block-sliding-stride', type=int, default=32,
+                       help='Stride for compression block sliding in NSA. '
+                       'Must be <= nsa-compress-block-size.')
+    group.add_argument('--nsa-num-compressed-mem-kv', type=int, default=4,
+                       help='Number of learnable compressed memory KV slots '
+                       '(global tokens) in NSA.')
+    group.add_argument('--nsa-compress-mlp-expand-factor', type=float, default=2.0,
+                       help='Hidden expansion factor for compression MLP in NSA.')
+
     group.add_argument('--openai-gelu', action='store_true',
                        help='Use OpenAIs GeLU implementation. This option'
                        'should not be used unless for backward compatibility'

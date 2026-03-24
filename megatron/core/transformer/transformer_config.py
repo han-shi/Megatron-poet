@@ -198,6 +198,25 @@ class TransformerConfig(ModelParallelConfig):
     multi_latent_attention: bool = False
     """Whether to use multi-latent attention."""
 
+    ####################
+    # Native Sparse Attention (NSA / DeepSeek-style)
+    ####################
+    use_native_sparse_attention: bool = False
+    """Whether to use Native Sparse Attention (NSA) for long-context:
+    coarse compression + sliding window (selection branch removed)."""
+
+    nsa_compress_block_size: int = 64
+    """Block size for coarse-grained token compression in NSA."""
+
+    nsa_compress_block_sliding_stride: int = 32
+    """Stride for compression block sliding in NSA. Must be <= nsa_compress_block_size."""
+
+    nsa_num_compressed_mem_kv: int = 4
+    """Number of compressed memory KV slots (global tokens) in NSA."""
+
+    nsa_compress_mlp_expand_factor: float = 2.0
+    """Hidden expansion factor for compression MLP in NSA."""
+
     no_rope_freq: Optional[Union[int, List[int]]] = None
     """Controls which layers perform Rotary Position Embedding (RoPE). Accepts either:
     An integer N: Creates a pattern where RoPE is skipped every N-1 layers. For example,
@@ -1411,6 +1430,22 @@ class TransformerConfig(ModelParallelConfig):
                     f"Length of no_rope list ({len(self.no_rope_freq)}) must match "
                     f"the number of layers ({self.num_layers})"
                 )
+
+        # NSA validation
+        if self.use_native_sparse_attention:
+            assert self.nsa_compress_block_sliding_stride <= self.nsa_compress_block_size, (
+                f"nsa_compress_block_sliding_stride ({self.nsa_compress_block_sliding_stride}) "
+                f"must be <= nsa_compress_block_size ({self.nsa_compress_block_size})"
+            )
+            assert self.nsa_compress_block_sliding_stride > 0, (
+                "nsa_compress_block_sliding_stride must be > 0"
+            )
+            assert self.nsa_num_compressed_mem_kv > 0, (
+                "nsa_num_compressed_mem_kv must be > 0"
+            )
+            assert not self.multi_latent_attention, (
+                "NSA and MLA cannot be used together."
+            )
 
 
 @dataclass

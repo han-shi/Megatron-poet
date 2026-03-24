@@ -8,6 +8,10 @@ from megatron.core.models.backends import BackendSpecProvider, LocalSpecProvider
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType, LayerType
+from megatron.core.transformer.sparse_attention import (
+    NSASelfAttention,
+    NSASelfAttentionSubmodules,
+)
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.multi_latent_attention import (
@@ -74,6 +78,7 @@ def get_gpt_layer_with_transformer_engine_spec(
     moe_grouped_gemm: Optional[bool] = False,
     qk_layernorm: Optional[bool] = False,
     multi_latent_attention: Optional[bool] = False,
+    use_native_sparse_attention: Optional[bool] = False,
     fp8: Optional[str] = None,  # pylint: disable=unused-argument
     moe_use_legacy_grouped_gemm: Optional[bool] = False,
     qk_l2_norm: Optional[bool] = False,
@@ -120,7 +125,33 @@ def get_gpt_layer_with_transformer_engine_spec(
         use_te_op_fuser=use_te_op_fuser,
     )
 
-    if multi_latent_attention:
+    if use_native_sparse_attention:
+        assert not multi_latent_attention, "NSA and MLA cannot be used together."
+        return ModuleSpec(
+            module=TransformerLayer,
+            submodules=TransformerLayerSubmodules(
+                input_layernorm=backend.layer_norm(),
+                self_attention=ModuleSpec(
+                    module=NSASelfAttention,
+                    params={"attn_mask_type": AttnMaskType.causal},
+                    submodules=NSASelfAttentionSubmodules(
+                        linear_qkv=backend.column_parallel_linear(),
+                        compress_layernorm=IdentityOp,
+                        compress_mid_norm=backend.layer_norm(),
+                        compress_linear_k_1=backend.linear(),
+                        compress_linear_k_2=backend.linear(),
+                        compress_linear_v_1=backend.linear(),
+                        compress_linear_v_2=backend.linear(),
+                        linear_proj=backend.row_parallel_linear(),
+                    ),
+                ),
+                self_attn_bda=get_bias_dropout_add,
+                pre_mlp_layernorm=backend.layer_norm() if num_experts else IdentityOp,
+                mlp=mlp,
+                mlp_bda=get_bias_dropout_add,
+            ),
+        )
+    elif multi_latent_attention:
         assert qk_l2_norm is False, "qk_l2_norm is not supported with MLA."
         linear_q_up_proj = (
             backend.column_parallel_layer_norm_linear()
@@ -198,6 +229,7 @@ def get_gpt_layer_local_spec(
     moe_grouped_gemm: Optional[bool] = False,
     qk_layernorm: Optional[bool] = False,
     multi_latent_attention: Optional[bool] = False,
+    use_native_sparse_attention: Optional[bool] = False,
     fp8: Optional[str] = None,  # pylint: disable=unused-argument
     moe_use_legacy_grouped_gemm: Optional[bool] = False,
     normalization: Optional[str] = None,
@@ -246,7 +278,37 @@ def get_gpt_layer_local_spec(
         moe_use_legacy_grouped_gemm=moe_use_legacy_grouped_gemm,
     )
 
-    if multi_latent_attention:
+    if use_native_sparse_attention:
+        assert not multi_latent_attention, "NSA and MLA cannot be used together."
+        return ModuleSpec(
+            module=TransformerLayer,
+            submodules=TransformerLayerSubmodules(
+                input_layernorm=layer_norm,
+                self_attention=ModuleSpec(
+                    module=NSASelfAttention,
+                    params={"attn_mask_type": AttnMaskType.causal},
+                    submodules=NSASelfAttentionSubmodules(
+                        linear_qkv=backend.column_parallel_linear(),
+                        compress_layernorm=IdentityOp,
+                        compress_mid_norm=layer_norm,
+                        compress_linear_k_1=backend.linear(),
+                        compress_linear_k_2=backend.linear(),
+                        compress_linear_v_1=backend.linear(),
+                        compress_linear_v_2=backend.linear(),
+                        linear_proj=backend.row_parallel_linear(),
+                    ),
+                ),
+                self_attn_bda=get_bias_dropout_add,
+                pre_mlp_layernorm=layer_norm,
+                mlp=mlp,
+                mlp_bda=get_bias_dropout_add,
+                sharded_state_dict_keys_map={
+                    "input_layernorm.": "self_attention.linear_qkv.layer_norm_",
+                    "pre_mlp_layernorm.": "mlp.linear_fc1.layer_norm_",
+                },
+            ),
+        )
+    elif multi_latent_attention:
         assert qk_l2_norm is False, "qk_l2_norm is not supported with MLA."
         return ModuleSpec(
             module=TransformerLayer,
@@ -407,6 +469,7 @@ def get_gpt_decoder_block_spec(
             moe_grouped_gemm=False,
             qk_layernorm=config.qk_layernorm,
             multi_latent_attention=config.multi_latent_attention,
+            use_native_sparse_attention=getattr(config, "use_native_sparse_attention", False),
             moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
@@ -416,6 +479,7 @@ def get_gpt_decoder_block_spec(
             moe_grouped_gemm=config.moe_grouped_gemm,
             qk_layernorm=config.qk_layernorm,
             multi_latent_attention=config.multi_latent_attention,
+            use_native_sparse_attention=getattr(config, "use_native_sparse_attention", False),
             moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
@@ -427,6 +491,7 @@ def get_gpt_decoder_block_spec(
             moe_grouped_gemm=False,
             qk_layernorm=config.qk_layernorm,
             multi_latent_attention=config.multi_latent_attention,
+            use_native_sparse_attention=getattr(config, "use_native_sparse_attention", False),
             moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
             normalization=normalization,
             qk_l2_norm=qk_l2_norm,
@@ -437,6 +502,7 @@ def get_gpt_decoder_block_spec(
             moe_grouped_gemm=config.moe_grouped_gemm,
             qk_layernorm=config.qk_layernorm,
             multi_latent_attention=config.multi_latent_attention,
+            use_native_sparse_attention=getattr(config, "use_native_sparse_attention", False),
             moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
             normalization=normalization,
             qk_l2_norm=qk_l2_norm,
