@@ -116,15 +116,22 @@ def switch_load_balancing_loss_func(
 
 
 def z_loss_func(logits, z_loss_coeff):
-    """Encourages the router's logits to remain small to enhance stability.
-    Please refer to the ST-MoE paper (https://arxiv.org/pdf/2202.08906.pdf) for details.
-    Use our modify version.
+    """Modified z-loss that encourages router logits to stay close to a uniform distribution.
+
+    Original ST-MoE z-loss (https://arxiv.org/pdf/2202.08906.pdf) penalises
+    ``logsumexp(logits)`` directly, which pushes all logits toward ``-inf``.
+    Here we subtract ``log(num_experts)`` — the logsumexp value that a perfect
+    uniform distribution would produce — so that the penalty is zero when the
+    router assigns equal probability to every expert and grows only when the
+    distribution deviates from uniform.  This encourages balanced routing
+    without unnecessarily shrinking the overall logit scale.
 
     Args:
-        logits (torch.Tensor): The logits of the router.
+        logits (torch.Tensor): Router logits of shape [num_tokens, num_experts].
+        z_loss_coeff (float): Coefficient for z-loss.
 
     Returns:
-        torch.Tensor: The logits after applying the z-loss.
+        torch.Tensor: Scalar z-loss value.
     """
     num_experts = logits.shape[1]
     mean_value = torch.log(torch.full((), num_experts, dtype=logits.dtype, device=logits.device))
@@ -850,6 +857,11 @@ def save_reduced_tokens_for_max_vio(
     already performed the all-reduce across TP×CP×DP ranks. This avoids a redundant
     all-reduce in the logging path.
 
+    Tracker design:
+    To avoid allocating a persistent dense [num_layers, num_experts] tensor for
+    sparse/non-uniform MoE placement, we keep per-layer vectors in a dict during
+    training and materialize a dense tensor only inside compute_and_track_max_vio.
+
     Args:
         stacked_tokens_per_expert: Already all-reduced token counts,
             shape [num_local_moe_layers, num_experts].
@@ -858,16 +870,15 @@ def save_reduced_tokens_for_max_vio(
         num_experts: Number of routed experts.
     """
     tracker = get_tokens_per_expert_tracker()
-    if "tokens_per_expert" not in tracker:
-        tracker["tokens_per_expert"] = torch.zeros(
-            num_layers, num_experts,
-            device=stacked_tokens_per_expert.device, dtype=torch.float32,
-        )
+    if "tokens_per_expert_by_layer" not in tracker:
+        tracker["tokens_per_expert_by_layer"] = {}
+        tracker["num_layers"] = num_layers
+        tracker["num_experts"] = num_experts
     tracker["tp_cp_dp_reduced"] = True
     for i, layer_number in enumerate(layer_numbers):
-        tracker["tokens_per_expert"][layer_number - 1] = (
-            stacked_tokens_per_expert[i].detach().float()
-        )
+        tracker["tokens_per_expert_by_layer"][int(layer_number)] = stacked_tokens_per_expert[
+            i
+        ].detach().float()
 
 
 def save_tokens_per_expert_for_max_vio(
@@ -890,18 +901,24 @@ def save_tokens_per_expert_for_max_vio(
     if layer_number is None:
         return
     tracker = get_tokens_per_expert_tracker()
-    if "tokens_per_expert" not in tracker:
-        tracker["tokens_per_expert"] = torch.zeros(
-            num_layers, num_experts, device=tokens_per_expert.device, dtype=torch.float32
+    if "tokens_per_expert_by_layer" not in tracker:
+        tracker["tokens_per_expert_by_layer"] = {}
+        tracker["num_layers"] = num_layers
+        tracker["num_experts"] = num_experts
+    layer_number = int(layer_number)
+    if layer_number not in tracker["tokens_per_expert_by_layer"]:
+        tracker["tokens_per_expert_by_layer"][layer_number] = torch.zeros(
+            num_experts, device=tokens_per_expert.device, dtype=torch.float32
         )
-    tracker["tokens_per_expert"][layer_number - 1] += tokens_per_expert.detach().float()
+    tracker["tokens_per_expert_by_layer"][layer_number] += tokens_per_expert.detach().float()
 
 
 def clear_tokens_per_expert_tracker():
     """Clear the tokens-per-expert tracker after logging."""
     tracker = get_tokens_per_expert_tracker()
-    if "tokens_per_expert" in tracker:
-        tracker["tokens_per_expert"].zero_()
+    tracker.pop("tokens_per_expert_by_layer", None)
+    tracker.pop("num_layers", None)
+    tracker.pop("num_experts", None)
     tracker.pop("tp_cp_dp_reduced", None)
 
 
@@ -926,13 +943,38 @@ def compute_and_track_max_vio(
     When expert_bias is disabled (fallback), the full PP + TP×CP×DP all-reduce
     is performed here.
 
+    Timing: This function is called from training_log() which runs after
+    finalize_model_grads(). The PP all-reduce here is safe because all
+    pipeline stages have finished their forward-backward pass by this point.
+    Under virtual-pipeline (interleaved) schedules each stage writes to
+    disjoint layer indices, so the sum-reduce produces correct global counts.
+
     Reference: https://arxiv.org/abs/2408.15664v1 Section 4.1, Eq. (4)
     """
     tracker = get_tokens_per_expert_tracker()
-    if "tokens_per_expert" not in tracker:
+    if "tokens_per_expert_by_layer" not in tracker:
         return
 
-    tokens_per_expert = tracker["tokens_per_expert"]  # [num_layers, num_experts]
+    by_layer = tracker["tokens_per_expert_by_layer"]
+    if len(by_layer) == 0:
+        return
+
+    first_tensor = next(iter(by_layer.values()))
+    tracked_num_layers = tracker.get("num_layers", num_layers)
+    tracked_num_experts = tracker.get("num_experts", first_tensor.shape[0])
+    if tracked_num_layers is None:
+        return
+
+    # Materialize dense [num_layers, num_experts] only at logging time.
+    # This keeps iteration-time memory usage low when MoE layers are sparse.
+    tokens_per_expert = torch.zeros(
+        tracked_num_layers,
+        tracked_num_experts,
+        device=first_tensor.device,
+        dtype=torch.float32,
+    )
+    for layer_number, layer_tokens in by_layer.items():
+        tokens_per_expert[layer_number - 1] = layer_tokens
     already_reduced = tracker.get("tp_cp_dp_reduced", False)
 
     # Collect from all pipeline stages (each stage only has its own layers, others are zero)

@@ -1204,9 +1204,9 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     timers = get_timers()
 
     monitor_interval = args.monitor_interval if args.monitor_interval else args.save_interval
-    monitor_turn_on = args.enable_monitor and args.curr_iteration % monitor_interval == 0
+    should_monitor = args.enable_monitor and args.curr_iteration % monitor_interval == 0
 
-    if monitor_turn_on:
+    if should_monitor:
         set_router_monitor(model, enabled=True)
 
     rerun_state_machine = get_rerun_state_machine()
@@ -1232,7 +1232,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                 if isinstance(optim_instance, DistributedOptimizer):
                     optim_instance._copy_main_params_to_param_buffer()
         # Forward pass.
-        with TraceTrainingStats(model=model) if monitor_turn_on else nullcontext():
+        with TraceTrainingStats(model=model) if should_monitor else nullcontext():
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=data_iterator,
@@ -1258,7 +1258,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         unwrapped_model = unwrap_model(model[0])
         unwrapped_model.cancel_gradients_last_layer(args.curr_iteration)
     
-    if monitor_turn_on:
+    if should_monitor:
         monitor_param_grad(model)
         monitor_router_logits(model)
         set_router_monitor(model, enabled=False)

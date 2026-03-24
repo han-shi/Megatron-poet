@@ -2,20 +2,12 @@
 
 """Pretrain and SFT GPT."""
 
-import datetime
-import os
+import logging
 import torch
 
 from functools import partial
 from typing import List, Optional, Tuple, Union
-from megatron.core import parallel_state
-from megatron.training import get_args
-from megatron.training import inprocess_restart
-from megatron.training import print_rank_0
-from megatron.training import get_timers
-from megatron.training import get_tokenizer
-from megatron.core import mpu
-from megatron.core.enums import ModelType
+from megatron.core import mpu, parallel_state
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
 from megatron.core.datasets.simple_dataset import SimpleBlendedMegatronDatasetBuilder, SimpleGPTDataset
@@ -33,7 +25,7 @@ from megatron.core.models.gpt.heterogeneous.heterogeneous_layer_specs import (
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.transformer.spec_utils import import_module
 from megatron.core.utils import StragglerDetector
-from megatron.training import get_args, get_timers, get_tokenizer, pretrain, print_rank_0
+from megatron.training import get_args, get_timers, get_tokenizer, inprocess_restart, pretrain, print_rank_0
 from megatron.training.arguments import core_transformer_config_from_args
 from megatron.training.utils import (
     get_batch_on_this_cp_rank,
@@ -57,6 +49,7 @@ except ImportError:
     has_nvidia_modelopt = False
 
 stimer = StragglerDetector()
+logger = logging.getLogger(__name__)
 
 
 def _get_transformer_layer_spec(use_te, config):
@@ -199,7 +192,17 @@ def model_provider(
         )
 
     if torch.distributed.get_rank() == 0:
-        print(model)
+        model_repr = repr(model)
+        max_chars = 20000
+        if len(model_repr) > max_chars:
+            logger.info(
+                "Model architecture (truncated to %d chars):\n%s\n... [truncated %d chars]",
+                max_chars,
+                model_repr[:max_chars],
+                len(model_repr) - max_chars,
+            )
+        else:
+            logger.info("Model architecture:\n%s", model_repr)
 
     return model
 

@@ -357,8 +357,8 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
 
         # [Module 3.5: Post SelfAttention Sandwich Norm]
         if self.config.use_sandwich_norm:
-            SandwichNormImpl = _get_sandwich_norm_impl()
-            self.post_self_attn_layernorm = SandwichNormImpl(
+            sandwich_norm_cls = _get_sandwich_norm_impl()
+            self.post_self_attn_layernorm = sandwich_norm_cls(
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
@@ -429,8 +429,8 @@ class TransformerLayer(MegatronModule, BaseTransformerLayer):
 
         # [Module 9.5: Post MLP Sandwich Norm]
         if self.config.use_sandwich_norm:
-            SandwichNormImpl = _get_sandwich_norm_impl()
-            self.post_mlp_layernorm = SandwichNormImpl(
+            sandwich_norm_cls = _get_sandwich_norm_impl()
+            self.post_mlp_layernorm = sandwich_norm_cls(
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,

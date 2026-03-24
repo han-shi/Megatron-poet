@@ -60,8 +60,8 @@ MIN_LR=7e-6
 # ==============================================================================
 
 ## main dir
-MAIN_DIR=/public/Workspace ## ??
-SAVE_DIR=""
+MAIN_DIR="${MAIN_DIR:-/public/Workspace}"
+SAVE_DIR=$MAIN_DIR/experiments ## ??
 
 if [ -z "$SAVE_DIR" ]; then
     echo "Error: SAVE_DIR is not set." >&2
@@ -71,15 +71,15 @@ fi
 ## data and tokenizer
 DATA_NAME=dolma3-Shuffle-Stack-part0 ## ??
 VALID_DATA_NAME=dolma3_Shuffle-Stack-part1
-DATA=/public/Datasets/04_mixing_lists/DeepSeek-V3+dolma3_mix-6T+Shuffle+Stack.part0.list ## ??
-VALID_DATA=/public/Datasets/04_mixing_lists/DeepSeek-V3+dolma3_mix-6T+Shuffle+Stack.part1.list
-TOKENIZER=/public/Datasets/00_tokenizers/DeepSeek-V3
+DATA="${DATA:-/public/Datasets/04_mixing_lists/DeepSeek-V3+dolma3_mix-6T+Shuffle+Stack.part0.list}"
+VALID_DATA="${VALID_DATA:-/public/Datasets/04_mixing_lists/DeepSeek-V3+dolma3_mix-6T+Shuffle+Stack.part1.list}"
+TOKENIZER="${TOKENIZER:-/public/Datasets/00_tokenizers/DeepSeek-V3}"
 
 RUNTIME=$(date +%m%d%H%M)
 DATE=$(date +%Y%m%d)
 export WANDB_PROJECT="H200_baseline_3Bv2" ## ??
 export WANDB_EXP_NAME="DPSK3bv2_bf16_seqlen${SEQ_LEN}_node${NUM_NODES}_data${DATA_NAME}_mbs${MBS}_gbs${GBS}_TP${TP}_PP${PP}_CP${CP}_EP${EP}_eval${EVAL_STEP}_save${SAVE_STEP}_${RUNTIME}"
-export WANDB_API_KEY="4604e54e9c69942344bf98f695b966bc710a6a90" ## ??
+export WANDB_API_KEY="${WANDB_API_KEY:?Error: WANDB_API_KEY not set. Please export it from your environment.}"
 export WANDB_SYNC_TENSORBOARD=false
 
 EXP_NAME=$WANDB_EXP_NAME
@@ -104,6 +104,12 @@ mkdir -p "$DATA_CACHE_PATH"
 
 # Get script directory
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
+
+# Persist logs next to this launch script while keeping console output.
+LOG_TIMESTAMP=$(date +"%Y-%m-%d-%H-%M-%S")
+LOG_FILE="${SCRIPT_DIR}/train_output_${LOG_TIMESTAMP}.log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+echo "Logging to: $LOG_FILE"
 
 # ==============================================================================
 # Parse YAML Configuration
@@ -272,7 +278,8 @@ CHECKPOINT_LOGGING_ARGS=(
 # ==============================================================================
 # Validation
 # ==============================================================================
-export PYTHONPATH=/public/yimeng/code/sandwich_and_z_loss/Megatron-LM
+SCRIPT_ABS_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
+export PYTHONPATH="${PYTHONPATH:-$(dirname "$SCRIPT_ABS_DIR")}"
 cd $PYTHONPATH
 if [ ! -f "$PRETRAIN_SCRIPT_PATH" ]; then
     echo "Error: pretrain_gpt.py not found at $PRETRAIN_SCRIPT_PATH"

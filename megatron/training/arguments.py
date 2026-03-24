@@ -782,6 +782,11 @@ def validate_args(args, defaults={}):
         if args.save_retain_interval is not None:
             assert args.save_retain_interval > 0
             assert args.save_retain_interval % args.save_interval == 0
+    if args.enable_monitor:
+        assert args.save is not None, (
+            "When using --enable-monitor, the --save option must be specified "
+            "so monitor outputs can be persisted."
+        )
     # Mixed precision checks.
     if args.fp16_lm_cross_entropy:
         assert args.fp16, 'lm cross entropy in fp16 only support in fp16 mode.'
@@ -892,6 +897,13 @@ def validate_args(args, defaults={}):
     # Keep the 'add bias' args in sync; add_qkv_bias is more targeted.
     if args.add_bias_linear:
         args.add_qkv_bias = True
+    if args.use_sandwich_norm and args.add_bias_linear:
+        warn_rank_0(
+            "Using --use-sandwich-norm without --disable-bias-linear can change sandwich-norm behavior "
+            "because output bias is added after the post-norm path. "
+            "Recommended: set --disable-bias-linear.",
+            args.rank,
+        )
 
     # Retro checks.
     if args.retro_add_retriever:
@@ -1515,7 +1527,6 @@ def _add_network_size_args(parser):
                        '(global tokens) in NSA.')
     group.add_argument('--nsa-compress-mlp-expand-factor', type=float, default=2.0,
                        help='Hidden expansion factor for compression MLP in NSA.')
-
     group.add_argument('--openai-gelu', action='store_true',
                        help='Use OpenAIs GeLU implementation. This option'
                        'should not be used unless for backward compatibility'

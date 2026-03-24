@@ -5,23 +5,57 @@ TraceDict will hook all modules at once.
 """
 
 import contextlib
+import logging
+import os
 from collections import OrderedDict
 
 import torch
 
 from megatron.training.global_vars import get_args
 
+logger = logging.getLogger(__name__)
+_SMALL_TENSOR_SKIP_WARNED = False
+
+
+def _get_monitor_min_elements():
+    """Minimum number of elements required for compute_stat."""
+    # Keep backward-compatible behavior by default (skip <=2 elements).
+    raw_value = os.getenv("MEGATRON_MONITOR_MIN_ELEMENTS", "3")
+    try:
+        min_elements = int(raw_value)
+    except ValueError:
+        logger.warning(
+            "Invalid MEGATRON_MONITOR_MIN_ELEMENTS=%r, fallback to 3.",
+            raw_value,
+        )
+        min_elements = 3
+    return max(min_elements, 1)
+
 def compute_stat(param):
+    global _SMALL_TENSOR_SKIP_WARNED
     args = get_args()
     monitor_values = set(args.monitor_values.split(','))
     if isinstance(param, tuple):
         param = param[0]
-    if isinstance(param, torch.Tensor) or isinstance(param, torch.nn.Parameter): 
+    if isinstance(param, torch.Tensor) or isinstance(param, torch.nn.Parameter):
         param = param.detach()
         param = param.reshape(-1)
-        if param.shape[0] <= 2:
+        min_elements = _get_monitor_min_elements()
+        if param.shape[0] < min_elements:
+            if not _SMALL_TENSOR_SKIP_WARNED:
+                logger.warning(
+                    "Skipping tensors with fewer than %d elements in compute_stat. "
+                    "Set MEGATRON_MONITOR_MIN_ELEMENTS to adjust this threshold.",
+                    min_elements,
+                )
+                _SMALL_TENSOR_SKIP_WARNED = True
+            logger.debug(
+                "Skipping parameter with %d element(s) in compute_stat (threshold=%d).",
+                param.shape[0],
+                min_elements,
+            )
             return None
-        l = param.shape[0]
+        num_elements = param.shape[0]
         result = {}
         if "mean" in monitor_values:
             mean_param = torch.mean(param)
@@ -34,8 +68,8 @@ def compute_stat(param):
             max_param = torch.max(param)
             result["top1"] = max_param.item()
         if "top10%" in monitor_values:
-            if l > 10:
-                k = l // 10 + 1
+            if num_elements > 10:
+                k = num_elements // 10 + 1
                 topk_value = torch.topk(param, k)[0]
                 top10percent = topk_value[-1]
             else:
