@@ -217,6 +217,14 @@ class TransformerConfig(ModelParallelConfig):
     nsa_compress_mlp_expand_factor: float = 2.0
     """Hidden expansion factor for compression MLP in NSA."""
 
+    nsa_swa_window_size: int = 0
+    """If > 0, concatenate compressed KV (no RoPE) with a sliding-window KV branch
+    (RoPE on keys) in NSA attention. 0 keeps compress-only behavior."""
+
+    nsa_swa_only: bool = False
+    """When True, use sliding-window attention only (no compression).
+    Requires nsa_swa_window_size > 0. The compress MLP is not created"""
+
     no_rope_freq: Optional[Union[int, List[int]]] = None
     """Controls which layers perform Rotary Position Embedding (RoPE). Accepts either:
     An integer N: Creates a pattern where RoPE is skipped every N-1 layers. For example,
@@ -1443,6 +1451,18 @@ class TransformerConfig(ModelParallelConfig):
             assert self.nsa_num_compressed_mem_kv > 0, (
                 "nsa_num_compressed_mem_kv must be > 0"
             )
+            assert self.nsa_swa_window_size >= 0, (
+                f"nsa_swa_window_size ({self.nsa_swa_window_size}) must be >= 0"
+            )
+            if self.nsa_swa_window_size > 0:
+                assert not self.no_rope_freq, (
+                    "nsa_swa_window_size > 0 requires RoPE on all layers. "
+                    "Set no_rope_freq=None (do not skip RoPE) when using NSA SWA."
+                )
+            if self.nsa_swa_only:
+                assert self.nsa_swa_window_size > 0, (
+                    "nsa_swa_only=True requires nsa_swa_window_size > 0."
+                )
             assert not self.multi_latent_attention, (
                 "NSA and MLA cannot be used together."
             )

@@ -1527,6 +1527,12 @@ def _add_network_size_args(parser):
                        '(global tokens) in NSA.')
     group.add_argument('--nsa-compress-mlp-expand-factor', type=float, default=2.0,
                        help='Hidden expansion factor for compression MLP in NSA.')
+    group.add_argument('--nsa-swa-window-size', type=int, default=0,
+                       help='Sliding-window size for NSA hybrid (compress KV + local '
+                       'RoPE KV). 0 = compress-only attention.')
+    group.add_argument('--nsa-swa-only', action='store_true', default=False,
+                       help='Use sliding-window attention only (no compression). '
+                       'Requires --nsa-swa-window-size > 0.')
     group.add_argument('--openai-gelu', action='store_true',
                        help='Use OpenAIs GeLU implementation. This option'
                        'should not be used unless for backward compatibility'

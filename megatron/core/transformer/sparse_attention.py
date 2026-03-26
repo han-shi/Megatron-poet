@@ -134,16 +134,20 @@ class NSASelfAttention(MegatronModule):
             self.softmax_scale = config.softmax_scale
 
         # ---- NSA hyper-parameters ------------------------------------------
+        self.swa_only = config.nsa_swa_only
+        self.swa_window_size = config.nsa_swa_window_size
+
         self.compress_block_size = config.nsa_compress_block_size
         self.compress_block_sliding_stride = config.nsa_compress_block_sliding_stride
         self.num_compressed_mem_kv = config.nsa_num_compressed_mem_kv
         compress_mlp_expand_factor = config.nsa_compress_mlp_expand_factor
 
-        assert self.compress_block_size >= self.compress_block_sliding_stride > 0, (
-            f"compress_block_size ({self.compress_block_size}) must be >= "
-            f"compress_block_sliding_stride ({self.compress_block_sliding_stride}) > 0"
-        )
-        assert self.num_compressed_mem_kv > 0, "num_compressed_mem_kv must be > 0"
+        if not self.swa_only:
+            assert self.compress_block_size >= self.compress_block_sliding_stride > 0, (
+                f"compress_block_size ({self.compress_block_size}) must be >= "
+                f"compress_block_sliding_stride ({self.compress_block_sliding_stride}) > 0"
+            )
+            assert self.num_compressed_mem_kv > 0, "num_compressed_mem_kv must be > 0"
 
         self.causal = True  # NSA is for autoregressive models
 
@@ -167,78 +171,74 @@ class NSASelfAttention(MegatronModule):
         )
 
         # ==================================================================
-        # 2. Compress path  (replicated linear via spec system)
+        # 2. Compress path  (skipped when swa_only=True)
         # ==================================================================
-        compress_dim = self.compress_block_size * head_dim
+        if not self.swa_only:
+            compress_dim = self.compress_block_size * head_dim
 
-        if submodules.compress_layernorm is not None:
-            self.compress_layernorm = build_module(
-                submodules.compress_layernorm,
-                config=config,
-                hidden_size=compress_dim,
-                eps=config.layernorm_epsilon,
-            )
-        else:
-            self.compress_layernorm = None
+            if submodules.compress_layernorm is not None:
+                self.compress_layernorm = build_module(
+                    submodules.compress_layernorm,
+                    config=config,
+                    hidden_size=compress_dim,
+                    eps=config.layernorm_epsilon,
+                )
+            else:
+                self.compress_layernorm = None
 
-        compress_hidden = int(compress_mlp_expand_factor * compress_dim)
-        self._compress_hidden = compress_hidden
+            compress_hidden = int(compress_mlp_expand_factor * compress_dim)
+            self._compress_hidden = compress_hidden
 
-        # Optional mid-norm between down and up projections in compress MLP
-        if submodules.compress_mid_norm is not None and submodules.compress_mid_norm is not IdentityOp:
-            self.compress_mid_norm = build_module(
-                submodules.compress_mid_norm,
-                config=config,
-                hidden_size=compress_hidden,
-                eps=config.layernorm_epsilon,
-            )
-        else:
-            self.compress_mid_norm = None
+            if submodules.compress_mid_norm is not None and submodules.compress_mid_norm is not IdentityOp:
+                self.compress_mid_norm = build_module(
+                    submodules.compress_mid_norm,
+                    config=config,
+                    hidden_size=compress_hidden,
+                    eps=config.layernorm_epsilon,
+                )
+            else:
+                self.compress_mid_norm = None
 
-        # K compress MLP: Linear → ReLU → Linear
-        self.compress_k_down = self._build_compress_linear(
-            submodules.compress_linear_k_1, compress_dim, compress_hidden,
-            config, init_method, 'compress_k_down',
-        )
-        self.compress_k_up = self._build_compress_linear(
-            submodules.compress_linear_k_2, compress_hidden, head_dim,
-            config, init_method, 'compress_k_up',
-        )
-        # V compress MLP: Linear → ReLU → Linear
-        self.compress_v_down = self._build_compress_linear(
-            submodules.compress_linear_v_1, compress_dim, compress_hidden,
-            config, init_method, 'compress_v_down',
-        )
-        self.compress_v_up = self._build_compress_linear(
-            submodules.compress_linear_v_2, compress_hidden, head_dim,
-            config, init_method, 'compress_v_up',
-        )
-        self.compress_act = nn.ReLU()
+            self.compress_k_down = self._build_compress_linear(
+                submodules.compress_linear_k_1, compress_dim, compress_hidden,
+                config, init_method, 'compress_k_down',
+            )
+            self.compress_k_up = self._build_compress_linear(
+                submodules.compress_linear_k_2, compress_hidden, head_dim,
+                config, init_method, 'compress_k_up',
+            )
+            self.compress_v_down = self._build_compress_linear(
+                submodules.compress_linear_v_1, compress_dim, compress_hidden,
+                config, init_method, 'compress_v_down',
+            )
+            self.compress_v_up = self._build_compress_linear(
+                submodules.compress_linear_v_2, compress_hidden, head_dim,
+                config, init_method, 'compress_v_up',
+            )
+            self.compress_act = nn.ReLU()
 
-        # Learnable compressed-memory tokens (global context)
-        self.compress_mem_kv = nn.Parameter(
-            torch.zeros(
-                2,
-                self.num_query_groups_per_partition,  # ← per-head
-                self.num_compressed_mem_kv,
-                head_dim,
+            self.compress_mem_kv = nn.Parameter(
+                torch.zeros(
+                    2,
+                    self.num_query_groups_per_partition,
+                    self.num_compressed_mem_kv,
+                    head_dim,
+                )
             )
-        )
-        # Intra-block position embeddings (added to K/V within each window)
-        self.k_intrablock_positions = nn.Parameter(
-            torch.zeros(
-                self.num_query_groups_per_partition,
-                self.compress_block_size,
-                head_dim,
+            self.k_intrablock_positions = nn.Parameter(
+                torch.zeros(
+                    self.num_query_groups_per_partition,
+                    self.compress_block_size,
+                    head_dim,
+                )
             )
-        )
-        self.v_intrablock_positions = nn.Parameter(
-            torch.zeros(
-                self.num_query_groups_per_partition,
-                self.compress_block_size,
-                head_dim,
+            self.v_intrablock_positions = nn.Parameter(
+                torch.zeros(
+                    self.num_query_groups_per_partition,
+                    self.compress_block_size,
+                    head_dim,
+                )
             )
-        )
 
         # ==================================================================
         # 3. Output projection (RowParallelLinear – standard Megatron)
@@ -502,11 +502,151 @@ class NSASelfAttention(MegatronModule):
 
         return ck, cv
 
+    def _gather_swa_kv(
+        self,
+        k_seq: Tensor,
+        v_seq: Tensor,
+        sq: int,
+        device: torch.device,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        """Gather last ``swa_window_size`` keys/values per query position.
+
+        Uses ``F.pad`` + ``unfold`` to return strided *views* instead of
+        copies, so memory cost is O(sq) rather than O(sq * W).
+
+        Args:
+            k_seq, v_seq: ``(B, H_kv, sq, D)`` (RoPE already applied to ``k_seq``).
+        Returns:
+            k_win, v_win: ``(B, H_kv, sq, W, D)`` — strided views, not copies.
+            valid: ``(B, 1, sq, W)`` — ``True`` where the slot is a real token.
+        """
+        w = self.swa_window_size
+        b = k_seq.size(0)
+
+        k_padded = F.pad(k_seq, (0, 0, w - 1, 0))  # (B, H, sq+w-1, D)
+        v_padded = F.pad(v_seq, (0, 0, w - 1, 0))
+
+        k_win = k_padded.unfold(2, w, 1).permute(0, 1, 2, 4, 3)  # (B, H, sq, W, D)
+        v_win = v_padded.unfold(2, w, 1).permute(0, 1, 2, 4, 3)
+
+        t_idx = torch.arange(sq, device=device, dtype=torch.long).unsqueeze(1)
+        w_idx = torch.arange(w, device=device, dtype=torch.long).unsqueeze(0)
+        valid = (t_idx - (w - 1) + w_idx) >= 0  # (sq, W)
+        valid_b = valid.unsqueeze(0).unsqueeze(0).expand(b, 1, -1, -1)
+
+        return k_win, v_win, valid_b
+
     # ------------------------------------------------------------------
-    # Compressed attention
+    # Mask helpers
     # ------------------------------------------------------------------
 
-    def _compressed_attention(
+    def _build_compress_mask(
+        self,
+        num_compress: int,
+        seq_len: int,
+        batch: int,
+        device: torch.device,
+        attention_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Causal + document mask for compressed KV (including memory tokens).
+
+        Returns:
+            ``(B_out, 1, sq, mem + num_compress)`` bool, ``True`` = attend.
+            ``B_out`` is ``batch`` when a per-sample document mask is present,
+            otherwise 1 (broadcastable).
+        """
+        q_pos = torch.arange(seq_len, device=device, dtype=torch.long)
+
+        if num_compress > 0:
+            k_pos = (
+                (torch.arange(num_compress, device=device, dtype=torch.long) + 1)
+                * self.compress_block_sliding_stride - 1
+            )
+            k_pos = F.pad(k_pos, (self.num_compressed_mem_kv, 0), value=-1)
+        else:
+            k_pos = torch.full(
+                (self.num_compressed_mem_kv,), -1,
+                device=device, dtype=torch.long,
+            )
+
+        mask = (k_pos.unsqueeze(0) <= q_pos.unsqueeze(1))[None, None, :, :]
+
+        if attention_mask is not None and attention_mask.size(0) > 1 and num_compress > 0:
+            compress_end = (
+                (torch.arange(num_compress, device=device, dtype=torch.long) + 1)
+                * self.compress_block_sliding_stride - 1
+            ).clamp(0, seq_len - 1)
+            doc_blocked = attention_mask[:, :, :, compress_end]
+            mem_ok = torch.zeros(
+                attention_mask.size(0), 1, seq_len,
+                self.num_compressed_mem_kv,
+                dtype=torch.bool, device=device,
+            )
+            mask = mask & ~torch.cat([mem_ok, doc_blocked], dim=-1)
+
+        if mask.size(0) == 1 and batch > 1:
+            mask = mask.expand(batch, -1, -1, -1)
+        return mask
+
+    def _build_swa_mask(
+        self,
+        swa_valid: Tensor,
+        seq_len: int,
+        batch: int,
+        device: torch.device,
+        attention_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Sliding-window validity mask with optional document boundary masking.
+
+        Args:
+            swa_valid: ``(B, 1, sq, W)`` from ``_gather_swa_kv``.
+
+        Returns:
+            ``(B, 1, sq, W)`` bool, ``True`` = attend.
+        """
+        if attention_mask is None or attention_mask.size(0) <= 1:
+            return swa_valid
+
+        w = self.swa_window_size
+        t_idx = torch.arange(seq_len, device=device).view(seq_len, 1)
+        w_idx = torch.arange(w, device=device).view(1, w)
+        j_clamped = (t_idx - (w - 1) + w_idx).clamp(0, seq_len - 1).long()
+
+        m2d = attention_mask[:, 0]                                      # (B, sq, sq)
+        j_idx = j_clamped.view(1, seq_len, w).expand(batch, -1, -1)
+        blocked = torch.gather(m2d, dim=2, index=j_idx).unsqueeze(1)    # (B, 1, sq, W)
+        return swa_valid & ~blocked
+
+    # ------------------------------------------------------------------
+    # Compressed (+ optional SWA) attention
+    # ------------------------------------------------------------------
+
+    def _prepend_mem_kv(
+        self,
+        ck: Tensor,
+        cv: Tensor,
+        batch: int,
+        k_freqs: Optional[Tensor] = None,
+        device: Optional[torch.device] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """Prepend learnable memory tokens to compressed KV.
+
+        When ``k_freqs`` is provided, RoPE at position 0 is applied to the
+        memory K tokens before concatenation (compress-only path).
+        """
+        mem_ck = self.compress_mem_kv[0].unsqueeze(0).expand(batch, -1, -1, -1)
+        mem_cv = self.compress_mem_kv[1].unsqueeze(0).expand(batch, -1, -1, -1)
+        if k_freqs is not None:
+            mem_pos = torch.zeros(
+                self.num_compressed_mem_kv, device=device, dtype=torch.long,
+            )
+            mem_ck = self._apply_rope_bhsd(mem_ck, k_freqs, mem_pos)
+        num_compress = ck.size(2)
+        ck = torch.cat([mem_ck, ck], dim=2) if num_compress > 0 else mem_ck
+        cv = torch.cat([mem_cv, cv], dim=2) if num_compress > 0 else mem_cv
+        return ck, cv
+
+    def _compress_only_attention(
         self,
         q: Tensor,
         ck: Tensor,
@@ -516,99 +656,163 @@ class NSASelfAttention(MegatronModule):
         attention_mask: Optional[Tensor] = None,
         k_freqs: Optional[Tensor] = None,
     ) -> Tensor:
-        """Attention over compressed KV (coarse branch).
-
-        Uses gradient checkpointing to avoid storing the large fp32 attention
-        matrix for backward (recomputed instead).  GQA is handled via
-        broadcast rather than ``repeat_interleave`` to save memory.
-
-        Args:
-            q:      ``(B, num_q_heads, sq, D)``
-            ck, cv: ``(B, num_kv_groups, num_compressed, D)``
-            attention_mask: ``(B_mask, 1, sq, sq)`` bool, ``True`` = blocked.
-            k_freqs: ``(max_seq_len, 1, 1, rot_dim)``
-
-        Returns:
-            ``(B, num_q_heads, sq, D)``
-        """
+        """Attention over compressed KV only — uses SDPA fused kernel."""
         batch = q.size(0)
         num_compress = ck.size(2)
 
         if num_compress == 0:
             return torch.zeros_like(q)
 
-        # ---- Optional RoPE on compressed K (before prepending memory) -----
         if k_freqs is not None:
             virtual_pos = (
                 (torch.arange(num_compress, device=device, dtype=torch.long) + 1)
-                * self.compress_block_sliding_stride
-                - 1
+                * self.compress_block_sliding_stride - 1
             ).clamp(0, k_freqs.size(0) - 1)
             ck = self._apply_rope_bhsd(ck, k_freqs, virtual_pos)
 
-        # Prepend learnable compressed-memory tokens (global context)
-        mem_ck = self.compress_mem_kv[0].unsqueeze(0).expand(batch, -1, -1, -1)
-        mem_cv = self.compress_mem_kv[1].unsqueeze(0).expand(batch, -1, -1, -1)
-        if k_freqs is not None:
-            mem_pos = torch.zeros(
-                self.num_compressed_mem_kv, device=device, dtype=torch.long)
-            mem_ck = self._apply_rope_bhsd(mem_ck, k_freqs, mem_pos)
+        ck, cv = self._prepend_mem_kv(ck, cv, batch, k_freqs=k_freqs, device=device)
 
-        ck = torch.cat([mem_ck, ck], dim=2)  # (B, H_kv, mem+W, D)
-        cv = torch.cat([mem_cv, cv], dim=2)
-
-        # ---- Build causal / document mask once ----
-        attn_mask: Optional[Tensor] = None  # True = attend
+        # Additive mask for SDPA: 0 = attend, -inf = block
+        sdpa_mask: Optional[Tensor] = None
         if self.causal:
-            q_pos = torch.arange(seq_len, device=device, dtype=torch.long)
-            k_pos = (
-                (torch.arange(num_compress, device=device, dtype=torch.long) + 1)
-                * self.compress_block_sliding_stride
-                - 1
+            bool_mask = self._build_compress_mask(
+                num_compress, seq_len, batch, device, attention_mask,
             )
-            k_pos = F.pad(k_pos, (self.num_compressed_mem_kv, 0), value=-1)
+            sdpa_mask = torch.zeros_like(bool_mask, dtype=q.dtype)
+            sdpa_mask.masked_fill_(~bool_mask, float('-inf'))
 
-            causal_mask = k_pos.unsqueeze(0) <= q_pos.unsqueeze(1)
-            causal_mask = causal_mask[None, None, :, :]  # (1, 1, sq, kv)
+        # GQA: expand KV heads to match Q (MQA with Hkv=1 broadcasts naturally)
+        if self.num_grouped_queries > 1 and ck.size(1) > 1:
+            ck = ck.repeat_interleave(self.num_grouped_queries, dim=1)
+            cv = cv.repeat_interleave(self.num_grouped_queries, dim=1)
 
-            if attention_mask is not None and attention_mask.size(0) > 1:
-                compress_end = (
-                    (torch.arange(num_compress, device=device, dtype=torch.long) + 1)
-                    * self.compress_block_sliding_stride
-                    - 1
-                ).clamp(0, seq_len - 1)
+        return F.scaled_dot_product_attention(
+            q, ck, cv,
+            attn_mask=sdpa_mask,
+            dropout_p=self.config.attention_dropout if self.training else 0.0,
+            scale=self.softmax_scale,
+        )
 
-                doc_mask = attention_mask[:, :, :, compress_end]
-                mem_ok = torch.zeros(
-                    attention_mask.size(0), 1, seq_len,
-                    self.num_compressed_mem_kv,
-                    dtype=torch.bool, device=device,
-                )
-                doc_mask = torch.cat([mem_ok, doc_mask], dim=-1)
-                attn_mask = causal_mask & ~doc_mask
-            else:
-                attn_mask = causal_mask
+    def _compress_swa_attention(
+        self,
+        q: Tensor,
+        ck: Tensor,
+        cv: Tensor,
+        k_rope_seq: Tensor,
+        v_seq: Tensor,
+        seq_len: int,
+        device: torch.device,
+        attention_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Compress branch (NoPE) + sliding-window branch (RoPE).
 
-        # ---- Attention core (checkpointed during training) ----
-        # ck, cv stay as (B, H_kv, kv, D); matmul broadcasts to num_q_heads.
-        ck_t = ck.transpose(-2, -1)                             # (B, H_kv, D, kv)
+        Scores are ``[compress | swa]`` along the key axis with a joint softmax
+        over ``mem + num_compress + W`` positions.
+        """
+        batch = q.size(0)
+        num_compress = ck.size(2)
+        w = self.swa_window_size
+
+        ck_cat, cv_cat = self._prepend_mem_kv(ck, cv, batch)
+        c_kv = ck_cat.size(2)
+
+        k_win, v_win, swa_valid = self._gather_swa_kv(
+            k_rope_seq, v_seq, seq_len, device,
+        )
+
+        group_size = self.num_grouped_queries
+        assert q.size(1) == self.num_query_groups_per_partition * group_size, (
+            "Unexpected query head layout for NSA GQA."
+        )
+        q_grouped = q.reshape(
+            batch, self.num_query_groups_per_partition, group_size,
+            seq_len, self.head_dim,
+        )
+
+        attn_mask: Optional[Tensor] = None
+        if self.causal:
+            mask_c = self._build_compress_mask(
+                num_compress, seq_len, batch, device, attention_mask,
+            )
+            mask_s = self._build_swa_mask(
+                swa_valid, seq_len, batch, device, attention_mask,
+            )
+            attn_mask = torch.cat([mask_c, mask_s], dim=-1)
+
         softmax_scale = self.softmax_scale
         attn_drop = self.attn_drop
 
-        def _attn_core(q, ck_t, cv):
-            aw = torch.matmul(q, ck_t) * softmax_scale         # (B, H_q, sq, kv)
+        def _attn_core_hybrid(qg_, ck_cat_, cv_cat_, k_win_, v_win_):
+            logits_c = torch.einsum('bhgtd,bhkd->bhgtk', qg_, ck_cat_) * softmax_scale
+            logits_s = torch.einsum('bhgtd,bhtwd->bhgtw', qg_, k_win_) * softmax_scale
+            aw = torch.cat([logits_c, logits_s], dim=-1)
             if attn_mask is not None:
-                aw = aw.masked_fill(~attn_mask, torch.finfo(aw.dtype).min)
-            ap = F.softmax(aw, dim=-1, dtype=torch.float32).to(q.dtype)
+                aw = aw.masked_fill(
+                    ~attn_mask.unsqueeze(2), torch.finfo(aw.dtype).min,
+                )
+            ap = F.softmax(aw, dim=-1, dtype=torch.float32).to(qg_.dtype)
             ap = attn_drop(ap)
-            return torch.matmul(ap, cv)                         # (B, H_q, sq, D)
+            ap_c, ap_s = ap.split([c_kv, w], dim=-1)
+            out = torch.einsum('bhgtk,bhkd->bhgtd', ap_c, cv_cat_)
+            out = out + torch.einsum('bhgtw,bhtwd->bhgtd', ap_s, v_win_)
+            return out.reshape(batch, q.size(1), seq_len, self.head_dim)
 
-        if self.training:
+        if self.training and self.config.recompute_granularity is not None:
             return torch.utils.checkpoint.checkpoint(
-                _attn_core, q, ck_t, cv, use_reentrant=False,
+                _attn_core_hybrid,
+                q_grouped, ck_cat, cv_cat, k_win, v_win,
+                use_reentrant=False,
             )
-        return _attn_core(q, ck_t, cv)
+        return _attn_core_hybrid(q_grouped, ck_cat, cv_cat, k_win, v_win)
 
+    def _swa_only_attention(
+        self,
+        q: Tensor,
+        k_rope_seq: Tensor,
+        v_seq: Tensor,
+        seq_len: int,
+        device: torch.device,
+        attention_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Sliding-window attention only (no compression branch)."""
+        batch = q.size(0)
+
+        k_win, v_win, swa_valid = self._gather_swa_kv(
+            k_rope_seq, v_seq, seq_len, device,
+        )
+
+        group_size = self.num_grouped_queries
+        q_grouped = q.reshape(
+            batch, self.num_query_groups_per_partition, group_size,
+            seq_len, self.head_dim,
+        )
+
+        attn_mask: Optional[Tensor] = None
+        if self.causal:
+            attn_mask = self._build_swa_mask(
+                swa_valid, seq_len, batch, device, attention_mask,
+            )
+
+        softmax_scale = self.softmax_scale
+        attn_drop = self.attn_drop
+
+        def _attn_core_swa(qg_, k_win_, v_win_):
+            logits = torch.einsum('bhgtd,bhtwd->bhgtw', qg_, k_win_) * softmax_scale
+            if attn_mask is not None:
+                logits = logits.masked_fill(
+                    ~attn_mask.unsqueeze(2), torch.finfo(logits.dtype).min,
+                )
+            ap = F.softmax(logits, dim=-1, dtype=torch.float32).to(qg_.dtype)
+            ap = attn_drop(ap)
+            out = torch.einsum('bhgtw,bhtwd->bhgtd', ap, v_win_)
+            return out.reshape(batch, q.size(1), seq_len, self.head_dim)
+
+        if self.training and self.config.recompute_granularity is not None:
+            return torch.utils.checkpoint.checkpoint(
+                _attn_core_swa, q_grouped, k_win, v_win,
+                use_reentrant=False,
+            )
+        return _attn_core_swa(q_grouped, k_win, v_win)
 
     def forward(
         self,
@@ -651,6 +855,12 @@ class NSASelfAttention(MegatronModule):
         # apply RoPE to Q (real positions) and compressed K (virtual positions)
         # to give the coarse attention soft distance awareness.
         k_freqs: Optional[Tensor] = None
+        k_rope_bhsd: Optional[Tensor] = None
+        if self.swa_window_size > 0 and rotary_pos_emb is None:
+            raise RuntimeError(
+                "NSA SWA requires rotary_pos_emb (for RoPE on SWA keys). "
+                "Disable SWA or ensure this layer has RoPE enabled."
+            )
         if rotary_pos_emb is not None:
             if not isinstance(rotary_pos_emb, tuple):
                 rotary_pos_emb = (rotary_pos_emb, rotary_pos_emb)
@@ -658,17 +868,34 @@ class NSASelfAttention(MegatronModule):
             query = apply_rotary_pos_emb(
                 query, q_pos_emb, config=self.config)
             k_freqs = k_pos_emb                     # (sq, 1, 1, rot_dim)
+            if self.swa_window_size > 0:
+                key_rope = apply_rotary_pos_emb(
+                    key, k_pos_emb, config=self.config)
+                k_rope_bhsd = key_rope.permute(1, 2, 0, 3)
 
         # Convert to (batch, heads, seq, D) for attention maths
         q = query.permute(1, 2, 0, 3)  # (B, Hq, sq, D)  — RoPE already applied
         k = key.permute(1, 2, 0, 3)    # (B, Hkv, sq, D) — raw, goes to compression
         v = value.permute(1, 2, 0, 3)  # (B, Hkv, sq, D)
 
-        # ===== 2. Compress KV and attend ====================================
-        ck, cv = self._compress_kv(k, v, attention_mask=attention_mask)
-        out = self._compressed_attention(q, ck, cv, sq, device,
-                                         attention_mask=attention_mask,
-                                         k_freqs=k_freqs)
+        # ===== 2. Attend =====================================================
+        if self.swa_only:
+            out = self._swa_only_attention(
+                q, k_rope_bhsd, v, sq, device,
+                attention_mask=attention_mask,
+            )
+        else:
+            ck, cv = self._compress_kv(k, v, attention_mask=attention_mask)
+            if self.swa_window_size > 0:
+                out = self._compress_swa_attention(
+                    q, ck, cv, k_rope_bhsd, v, sq, device,
+                    attention_mask=attention_mask,
+                )
+            else:
+                out = self._compress_only_attention(
+                    q, ck, cv, sq, device,
+                    attention_mask=attention_mask, k_freqs=k_freqs,
+                )
         # out: (B, Hq, sq, D)
 
         # ===== 3. Output projection =========================================
