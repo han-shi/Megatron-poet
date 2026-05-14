@@ -91,6 +91,9 @@ class SelfAttentionSubmodules:
     """
 
     linear_qkv: Union[ModuleSpec, type] = None
+    linear_q: Union[ModuleSpec, type] = None
+    linear_k: Union[ModuleSpec, type] = None
+    linear_v: Union[ModuleSpec, type] = None
     core_attention: Union[ModuleSpec, type] = None
     linear_proj: Union[ModuleSpec, type] = None
     q_layernorm: Union[ModuleSpec, type] = None
@@ -242,7 +245,14 @@ class Attention(MegatronModule, ABC):
             attn_mask_type = self.attn_mask_type
         attn_mask_type = torch.tensor([attn_mask_type.value], dtype=torch.int)
         hidden_states = tensor_parallel.checkpoint(
-            custom_forward, False, query, key, value, attention_mask, rotary_pos_emb, attn_mask_type
+            custom_forward,
+            False,
+            query,
+            key,
+            value,
+            attention_mask,
+            rotary_pos_emb,
+            attn_mask_type,
         )
 
         return hidden_states
@@ -879,19 +889,61 @@ class SelfAttention(Attention):
             model_comm_pgs=model_comm_pgs,
         )
 
-        self.linear_qkv = build_module(
-            submodules.linear_qkv,
-            self.config.hidden_size,
-            self.query_projection_size + 2 * self.kv_projection_size,
-            config=self.config,
-            init_method=self.config.init_method,
-            gather_output=False,
-            bias=self.config.add_bias_linear or self.config.add_qkv_bias,
-            skip_bias_add=False,
-            is_expert=False,
-            tp_comm_buffer_name='qkv',
-            tp_group=self.model_comm_pgs.tp,
-        )
+        self.split_qkv_projections = bool(getattr(self.config, 'poet_split_qkv', False))
+        if self.split_qkv_projections:
+            self.linear_q = build_module(
+                submodules.linear_q if submodules.linear_q is not None else submodules.linear_qkv,
+                self.config.hidden_size,
+                self.query_projection_size,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=self.config.add_bias_linear or self.config.add_qkv_bias,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='q',
+                tp_group=self.model_comm_pgs.tp,
+            )
+            self.linear_k = build_module(
+                submodules.linear_k if submodules.linear_k is not None else submodules.linear_qkv,
+                self.config.hidden_size,
+                self.kv_projection_size,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=self.config.add_bias_linear or self.config.add_qkv_bias,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='k',
+                tp_group=self.model_comm_pgs.tp,
+            )
+            self.linear_v = build_module(
+                submodules.linear_v if submodules.linear_v is not None else submodules.linear_qkv,
+                self.config.hidden_size,
+                self.kv_projection_size,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=self.config.add_bias_linear or self.config.add_qkv_bias,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='v',
+                tp_group=self.model_comm_pgs.tp,
+            )
+        else:
+            self.linear_qkv = build_module(
+                submodules.linear_qkv,
+                self.config.hidden_size,
+                self.query_projection_size + 2 * self.kv_projection_size,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=self.config.add_bias_linear or self.config.add_qkv_bias,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='qkv',
+                tp_group=self.model_comm_pgs.tp,
+            )
 
         if submodules.q_layernorm is not None:
             self.q_layernorm = build_module(
@@ -988,6 +1040,38 @@ class SelfAttention(Attention):
         """
         Derives `query`, `key` and `value` tensors from `hidden_states`.
         """
+        if self.split_qkv_projections:
+            query, _ = self.linear_q(hidden_states)
+            key, _ = self.linear_k(hidden_states)
+            value, _ = self.linear_v(hidden_states)
+
+            query = query.view(
+                *query.size()[:-1],
+                self.num_attention_heads_per_partition,
+                self.hidden_size_per_attention_head,
+            )
+            key = key.view(
+                *key.size()[:-1],
+                self.num_query_groups_per_partition,
+                self.hidden_size_per_attention_head,
+            )
+            value = value.view(
+                *value.size()[:-1],
+                self.num_query_groups_per_partition,
+                self.hidden_size_per_attention_head,
+            )
+
+            if self.q_layernorm is not None:
+                query = self.q_layernorm(query)
+
+            if self.k_layernorm is not None:
+                key = self.k_layernorm(key)
+
+            if self.config.test_mode:
+                self.run_realtime_tests()
+
+            return query, key, value
+
         # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn)]
         mixed_qkv, _ = self.linear_qkv(hidden_states)
 
@@ -1043,7 +1127,12 @@ class SelfAttention(Attention):
 
     def _backward_qkv_proj(self):
         """Update weights for QKV projection layer"""
-        self.linear_qkv.backward_dw()
+        if self.split_qkv_projections:
+            self.linear_q.backward_dw()
+            self.linear_k.backward_dw()
+            self.linear_v.backward_dw()
+        else:
+            self.linear_qkv.backward_dw()
 
     def _backward_output_proj(self):
         """Update weights for output projection layer"""
@@ -1053,7 +1142,12 @@ class SelfAttention(Attention):
         """Set the attention layer for recompute input_layernorm. Only needed for fp8."""
         from megatron.core.extensions.transformer_engine import set_save_original_input
 
-        set_save_original_input(self.linear_qkv)
+        if self.split_qkv_projections:
+            set_save_original_input(self.linear_q)
+            set_save_original_input(self.linear_k)
+            set_save_original_input(self.linear_v)
+        else:
+            set_save_original_input(self.linear_qkv)
 
 
 class CrossAttention(Attention):

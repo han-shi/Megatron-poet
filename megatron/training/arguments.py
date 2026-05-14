@@ -1182,6 +1182,7 @@ def core_transformer_config_from_args(args, config_class=None):
     kw_args['num_layers_in_first_pipeline_stage']= args.decoder_first_pipeline_num_layers
     kw_args['num_layers_in_last_pipeline_stage']= args.decoder_last_pipeline_num_layers
     kw_args['fp8_param'] = args.fp8_param_gather
+    kw_args['poet_split_qkv'] = bool(getattr(args, 'use_poet', False))
     if args.swiglu:
         kw_args['activation_func'] = F.silu
         kw_args['gated_linear_unit'] = True
@@ -1533,6 +1534,23 @@ def _add_network_size_args(parser):
     group.add_argument('--nsa-swa-only', action='store_true', default=False,
                        help='Use sliding-window attention only (no compression). '
                        'Requires --nsa-swa-window-size > 0.')
+    # SepLLM Sparse Attention (arXiv:2412.12094)
+    group.add_argument('--use-sepllm-attention', action='store_true', default=False,
+                       help='Enable SepLLM sparse attention: attend only to initial '
+                       'tokens, separator tokens, and a local sliding window.')
+    group.add_argument('--sepllm-separator-token-ids', nargs='+', type=int, default=None,
+                       help='Token IDs of separator tokens for SepLLM '
+                       '(e.g., periods, commas, spaces, newlines).')
+    group.add_argument('--sepllm-init-token-count', type=int, default=3,
+                       help='Number of initial tokens (attention sinks) for SepLLM.')
+    group.add_argument('--sepllm-local-window-size', type=int, default=64,
+                       help='Local sliding window size for SepLLM.')
+    group.add_argument('--sepllm-padding-token-id', type=int, default=0,
+                       help='Padding token ID for SepLLM.')
+    group.add_argument('--sepllm-kernel', type=str, default='auto',
+                       choices=['auto', 'flex_attention', 'triton', 'dense'],
+                       help='Kernel backend for SepLLM sparse attention. '
+                       'auto picks best available (flex_attention > triton > dense).')
     group.add_argument('--openai-gelu', action='store_true',
                        help='Use OpenAIs GeLU implementation. This option'
                        'should not be used unless for backward compatibility'
@@ -2012,8 +2030,22 @@ def _add_training_args(parser):
                        help='Enable bias only in the QKV linear layers',
                        dest='add_qkv_bias')
     group.add_argument('--optimizer', type=str, default='adam',
-                       choices=['adam', 'sgd'],
+                       choices=['adam', 'sgd', 'muon'],
                        help='Optimizer function')
+    group.add_argument('--muon-matched-adamw-rms', type=float, default=0.2,
+                       help="Target AdamW update RMS that Muon is scaled to match "
+                            "(typically 0.2 ~ 0.4).")
+    group.add_argument('--muon-momentum', type=float, default=0.95,
+                       help='Momentum beta for Muon (internal SGD momentum).')
+    group.add_argument('--muon-ns-steps', type=int, default=5,
+                       help='Number of Newton-Schulz iteration steps for Muon.')
+    group.add_argument('--no-muon-nesterov', action='store_false',
+                       dest='muon_nesterov', default=True,
+                       help='Disable Nesterov momentum for Muon.')
+    group.add_argument('--muon-ns-num-head-groups', type=int, default=-1,
+                       help='For MLA q_up / kv_up projections: split attention heads '
+                            'into this many groups before running Newton-Schulz. '
+                            '-1 disables the override (use flat 2D shape).')
     group.add_argument('--optimizer-cpu-offload', action='store_true',
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,

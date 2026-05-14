@@ -160,6 +160,9 @@ class TransformerConfig(ModelParallelConfig):
     add_qkv_bias: bool = False
     """Add a bias term only for QKV projections."""
 
+    poet_split_qkv: bool = False
+    """Build self-attention Q, K and V projections as separate modules for POET/POET-X."""
+
     gated_linear_unit: bool = False
     """Use a gated linear unit for the first linear layer in the MLP."""
 
@@ -224,6 +227,33 @@ class TransformerConfig(ModelParallelConfig):
     nsa_swa_only: bool = False
     """When True, use sliding-window attention only (no compression).
     Requires nsa_swa_window_size > 0. The compress MLP is not created"""
+
+    ####################
+    # SepLLM Sparse Attention (ICML 2025, arXiv:2412.12094)
+    ####################
+    use_sepllm_attention: bool = False
+    """Enable SepLLM sparse attention: attend only to initial tokens,
+    separator tokens (punctuation/whitespace), and a local sliding window."""
+
+    sepllm_separator_token_ids: Optional[List[int]] = None
+    """Token IDs of separator tokens (e.g. '.', ',', '?', '!', ';', ':', ' ', '\\t', '\\n').
+    Must be set when use_sepllm_attention=True."""
+
+    sepllm_init_token_count: int = 3
+    """Number of initial tokens (attention sinks) to always attend to."""
+
+    sepllm_local_window_size: int = 64
+    """Size of the local sliding window for neighboring token attention."""
+
+    sepllm_padding_token_id: int = 0
+    """Token ID used for padding."""
+
+    sepllm_kernel: str = 'auto'
+    """Kernel backend for SepLLM sparse attention computation.
+    'auto': pick best available (flex_attention > triton > dense).
+    'flex_attention': PyTorch FlexAttention (>= 2.5) block-sparse kernel.
+    'triton': custom Triton fused kernel with block-level skip.
+    'dense': materialise full mask, no CUDA-level speedup (fallback)."""
 
     no_rope_freq: Optional[Union[int, List[int]]] = None
     """Controls which layers perform Rotary Position Embedding (RoPE). Accepts either:
@@ -1438,6 +1468,19 @@ class TransformerConfig(ModelParallelConfig):
                     f"Length of no_rope list ({len(self.no_rope_freq)}) must match "
                     f"the number of layers ({self.num_layers})"
                 )
+
+        # SepLLM validation
+        if self.use_sepllm_attention:
+            if self.sepllm_separator_token_ids is None or len(self.sepllm_separator_token_ids) == 0:
+                raise ValueError(
+                    "sepllm_separator_token_ids must be set when use_sepllm_attention=True."
+                )
+            assert self.sepllm_init_token_count >= 0, (
+                "sepllm_init_token_count must be >= 0"
+            )
+            assert self.sepllm_local_window_size > 0, (
+                "sepllm_local_window_size must be > 0"
+            )
 
         # NSA validation
         if self.use_native_sparse_attention:

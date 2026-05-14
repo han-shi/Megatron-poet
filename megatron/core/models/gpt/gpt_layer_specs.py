@@ -36,6 +36,7 @@ from megatron.core.transformer.transformer_layer import (
     TransformerLayerSubmodules,
     get_transformer_layer_offset,
 )
+from megatron.core.transformer.sepllm_dot_product_attention import SepLLMDotProductAttention
 
 try:
     import transformer_engine as te  # pylint: disable=unused-import
@@ -84,6 +85,8 @@ def get_gpt_layer_with_transformer_engine_spec(
     qk_l2_norm: Optional[bool] = False,
     use_te_op_fuser: Optional[bool] = False,
     use_kitchen: bool = False,
+    use_sepllm_sparse_kernel: bool = False,
+    poet_split_qkv: bool = False,
 ) -> ModuleSpec:
     """Use this spec to use lower-level Transformer Engine modules (required for fp8 training).
 
@@ -190,6 +193,47 @@ def get_gpt_layer_with_transformer_engine_spec(
         )
     else:
         qk_norm = backend.layer_norm(for_qk=True)
+        core_attn = (
+            ModuleSpec(module=SepLLMDotProductAttention)
+            if use_sepllm_sparse_kernel
+            else backend.core_attention()
+        )
+        if poet_split_qkv:
+            return ModuleSpec(
+                module=TransformerLayer,
+                submodules=TransformerLayerSubmodules(
+                    input_layernorm=backend.layer_norm(),
+                    self_attention=ModuleSpec(
+                        module=SelfAttention,
+                        params={"attn_mask_type": AttnMaskType.causal},
+                        submodules=SelfAttentionSubmodules(
+                            linear_q=backend.column_parallel_linear(),
+                            linear_k=backend.column_parallel_linear(),
+                            linear_v=backend.column_parallel_linear(),
+                            core_attention=core_attn,
+                            linear_proj=backend.row_parallel_linear(),
+                            q_layernorm=(
+                                L2Norm if qk_l2_norm else (qk_norm if qk_layernorm else IdentityOp)
+                            ),
+                            k_layernorm=(
+                                L2Norm if qk_l2_norm else (qk_norm if qk_layernorm else IdentityOp)
+                            ),
+                        ),
+                    ),
+                    self_attn_bda=get_bias_dropout_add,
+                    pre_mlp_layernorm=backend.layer_norm() if num_experts else IdentityOp,
+                    mlp=mlp,
+                    mlp_bda=get_bias_dropout_add,
+                    sharded_state_dict_keys_map={
+                        "mlp.0.weight": "mlp.linear_fc1.layer_norm_weight",
+                        "mlp.0.bias": "mlp.linear_fc1.layer_norm_bias",
+                        "mlp.1.basic_ops.0.weight": "mlp.linear_fc1.weight",
+                        "mlp.1.basic_ops.1.bias": "mlp.linear_fc1.bias",
+                        "mlp.3.basic_ops.0.weight": "mlp.linear_fc2.weight",
+                        "mlp.3.basic_ops.1.bias": "mlp.linear_fc2.bias",
+                    },
+                ),
+            )
         return ModuleSpec(
             module=TransformerLayer,
             submodules=TransformerLayerSubmodules(
@@ -198,7 +242,7 @@ def get_gpt_layer_with_transformer_engine_spec(
                     params={"attn_mask_type": AttnMaskType.causal},
                     submodules=SelfAttentionSubmodules(
                         linear_qkv=backend.column_parallel_layer_norm_linear(),
-                        core_attention=backend.core_attention(),
+                        core_attention=core_attn,
                         linear_proj=backend.row_parallel_linear(),
                         q_layernorm=(
                             L2Norm if qk_l2_norm else (qk_norm if qk_layernorm else IdentityOp)
@@ -235,6 +279,8 @@ def get_gpt_layer_local_spec(
     normalization: Optional[str] = None,
     qk_l2_norm: Optional[bool] = False,
     use_kitchen: bool = False,
+    use_sepllm_sparse_kernel: bool = False,
+    poet_split_qkv: bool = False,
 ) -> ModuleSpec:
     """Use this spec for an implementation using only modules in Megatron-Core.
 
@@ -336,6 +382,11 @@ def get_gpt_layer_local_spec(
             ),
         )
     else:
+        core_attn = (
+            ModuleSpec(module=SepLLMDotProductAttention)
+            if use_sepllm_sparse_kernel
+            else backend.core_attention()
+        )
         return ModuleSpec(
             module=TransformerLayer,
             submodules=TransformerLayerSubmodules(
@@ -344,8 +395,11 @@ def get_gpt_layer_local_spec(
                     module=SelfAttention,
                     params={"attn_mask_type": AttnMaskType.causal},
                     submodules=SelfAttentionSubmodules(
-                        linear_qkv=backend.column_parallel_linear(),
-                        core_attention=backend.core_attention(),
+                        linear_qkv=None if poet_split_qkv else backend.column_parallel_linear(),
+                        linear_q=backend.column_parallel_linear() if poet_split_qkv else None,
+                        linear_k=backend.column_parallel_linear() if poet_split_qkv else None,
+                        linear_v=backend.column_parallel_linear() if poet_split_qkv else None,
+                        core_attention=core_attn,
                         linear_proj=backend.row_parallel_linear(),
                         q_layernorm=(
                             L2Norm if qk_l2_norm else (qk_norm if qk_layernorm else IdentityOp)
@@ -462,6 +516,21 @@ def get_gpt_decoder_block_spec(
     vp_stage: Optional[int] = None,
 ) -> TransformerBlockSubmodules:
     """GPT block spec."""
+    _sepllm_on = getattr(config, 'use_sepllm_attention', False)
+    _sepllm_kernel = getattr(config, 'sepllm_kernel', 'dense')
+    _head_dim = getattr(config, 'kv_channels', 128)
+    # D <= 128: single-tile Triton kernel (GQA expansion materialised by caller).
+    # 128 < D <= 384: D-chunked Triton kernel with native GQA support is implemented
+    # and correct (see sepllm_kernels.py), but at head_dim=384 the Triton kernel is
+    # ~3.5x slower per fwd+bwd than TE FlashAttention (52 vs 15 ms at B=4,H=16,S=4096
+    # on L20X). The ~89% mask sparsity cannot close this 3.5x kernel-efficiency gap,
+    # so enabling it here regresses training from 33s to 47s per iter. Gate remains
+    # D <= 128; to unlock D > 128 you'd need a Triton/CUDA kernel that matches TE FA
+    # throughput (hard: TE FA is years of tuning + warp specialisation + cp.async).
+    use_sepllm_sparse_kernel = (
+        _sepllm_on and _sepllm_kernel != 'dense' and _head_dim <= 128
+    )
+
     if use_transformer_engine:
         layer_norm_impl = TENorm
         dense_layer_spec = get_gpt_layer_with_transformer_engine_spec(
@@ -473,6 +542,8 @@ def get_gpt_decoder_block_spec(
             moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
+            use_sepllm_sparse_kernel=use_sepllm_sparse_kernel,
+            poet_split_qkv=getattr(config, "poet_split_qkv", False),
         )
         moe_layer_spec = get_gpt_layer_with_transformer_engine_spec(
             num_experts=config.num_moe_experts,
@@ -483,6 +554,8 @@ def get_gpt_decoder_block_spec(
             moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
+            use_sepllm_sparse_kernel=use_sepllm_sparse_kernel,
+            poet_split_qkv=getattr(config, "poet_split_qkv", False),
         )
     else:
         layer_norm_impl = LNImpl
@@ -496,6 +569,8 @@ def get_gpt_decoder_block_spec(
             normalization=normalization,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
+            use_sepllm_sparse_kernel=use_sepllm_sparse_kernel,
+            poet_split_qkv=getattr(config, "poet_split_qkv", False),
         )
         moe_layer_spec = get_gpt_layer_local_spec(
             num_experts=config.num_moe_experts,
@@ -507,6 +582,8 @@ def get_gpt_decoder_block_spec(
             normalization=normalization,
             qk_l2_norm=qk_l2_norm,
             use_kitchen=config.use_kitchen,
+            use_sepllm_sparse_kernel=use_sepllm_sparse_kernel,
+            poet_split_qkv=getattr(config, "poet_split_qkv", False),
         )
 
     # Parse config.moe_layer_freq to determine the pattern of expert/dense layers.

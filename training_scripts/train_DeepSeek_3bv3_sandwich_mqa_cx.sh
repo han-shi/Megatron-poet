@@ -62,7 +62,7 @@ MIN_LR=7e-6
 # ==============================================================================
 
 ## main dir
-MAIN_DIR=/public/Workspace ## ??
+MAIN_DIR=/public/shihan/experiments ## ??
 SAVE_DIR=$MAIN_DIR/baseline_3bv3_mqa_cx_tiny
 
 if [ -z "$SAVE_DIR" ]; then

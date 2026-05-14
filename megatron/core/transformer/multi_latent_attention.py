@@ -404,6 +404,30 @@ class MLASelfAttention(MultiLatentAttention):
                 tp_comm_buffer_name='q_up_proj',
             )
 
+            # When training with Muon, the q_up projection is conceptually a
+            # [q_lora_rank, num_heads * q_head_dim] block-diagonal matrix; we
+            # reshape it to [num_head_groups, q_lora_rank, heads/g * q_head_dim]
+            # before Newton-Schulz so orthogonalization happens per head-group
+            # rather than across all heads. See Moonshot's Muon recipe.
+            from megatron.training import get_args
+            args = get_args()
+            if args.optimizer == 'muon' and args.muon_ns_num_head_groups > 0:
+                muon_ns_num_head_groups = args.muon_ns_num_head_groups
+                assert self.config.num_attention_heads % muon_ns_num_head_groups == 0, (
+                    f"num_attention_heads={self.config.num_attention_heads} must be "
+                    f"divisible by muon_ns_num_head_groups={muon_ns_num_head_groups}"
+                )
+                setattr(
+                    self.linear_q_up_proj.weight,
+                    'ns_shape',
+                    (
+                        muon_ns_num_head_groups,
+                        self.config.q_lora_rank,
+                        self.config.num_attention_heads * self.q_head_dim
+                        // muon_ns_num_head_groups,
+                    ),
+                )
+
         kv_down_proj_kwargs = {}
         if submodules.linear_kv_down_proj in [TELinear]:
             kv_down_proj_kwargs['parallel_mode'] = 'duplicated'
@@ -442,6 +466,28 @@ class MLASelfAttention(MultiLatentAttention):
             is_expert=False,
             tp_comm_buffer_name='kv_up_proj',
         )
+
+        # See the q_up_proj comment above for why we reshape the kv_up_proj
+        # weight into a head-grouped 3D tensor before Newton-Schulz.
+        from megatron.training import get_args
+        args = get_args()
+        if args.optimizer == 'muon' and args.muon_ns_num_head_groups > 0:
+            muon_ns_num_head_groups = args.muon_ns_num_head_groups
+            assert self.config.num_attention_heads % muon_ns_num_head_groups == 0, (
+                f"num_attention_heads={self.config.num_attention_heads} must be "
+                f"divisible by muon_ns_num_head_groups={muon_ns_num_head_groups}"
+            )
+            setattr(
+                self.linear_kv_up_proj.weight,
+                'ns_shape',
+                (
+                    muon_ns_num_head_groups,
+                    self.config.kv_lora_rank,
+                    self.config.num_attention_heads
+                    * (self.config.qk_head_dim + self.config.v_head_dim)
+                    // muon_ns_num_head_groups,
+                ),
+            )
 
         if self.config.q_lora_rank is not None:
             self.q_layernorm = build_module(

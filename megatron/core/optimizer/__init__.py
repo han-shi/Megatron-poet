@@ -7,6 +7,8 @@ import torch
 from torch.optim import SGD as CPUSGD
 from torch.optim import AdamW as CPUAdam
 
+from .muon import Muon
+
 try:
     from transformer_engine.pytorch.optimizers import FusedAdam as Adam
     from transformer_engine.pytorch.optimizers import FusedSGD as SGD
@@ -55,6 +57,7 @@ def _get_param_groups(
     decoupled_lr: Optional[float],
     decoupled_min_lr: Optional[float],
     default_skip_embedding_weight_decay: bool = False,
+    use_muon: bool = False,
 ) -> List[Dict]:
     """Create parameter groups for optimizer.
 
@@ -87,6 +90,9 @@ def _get_param_groups(
 
     # Map (wd_mult, lr_mult, is_expert_parallel, is_decoupled_lr) to params.
     params_map = {}
+    # When using Muon, 2D linear weights (non-embedding, non-bias) go into a
+    # separate map keyed by (wd_mult, lr_mult, is_expert_parallel).
+    muon_params_map = {}
     for model_chunk in model_chunks:
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
@@ -129,6 +135,29 @@ def _get_param_groups(
             ):
                 is_decoupled_lr = True
 
+            # Dispatch to Muon if this is a ">=2D" linear weight (non-embedding,
+            # non-bias). Everything else (biases, norms, embeddings, output
+            # layer) stays on AdamW.
+            bias_flag = name.endswith(".bias")
+            shape_flag = param.dim() >= 2
+            embedding_flag = ("embedding" in name) or ("output_layer" in name)
+            muon_flag = use_muon and shape_flag and (not bias_flag) and (not embedding_flag)
+            if muon_flag:
+                muon_key = (wd_mult, _lr_mult, is_expert_parallel)
+                if muon_key not in muon_params_map:
+                    muon_params_map[muon_key] = []
+                muon_params_map[muon_key].append(param)
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    f"Muon: {name} {tuple(param.shape)} "
+                    f"wd={not bool(wd_mult == 0.0)} "
+                    f"tp={getattr(param, 'tensor_model_parallel', False)} "
+                    f"partition_dim={getattr(param, 'partition_dim', -1)} "
+                    f"ns_shape={getattr(param, 'ns_shape', None)}",
+                )
+                continue
+
             key = (wd_mult, _lr_mult, is_expert_parallel, is_decoupled_lr)
             if key not in params_map:
                 params_map[key] = []
@@ -137,13 +166,17 @@ def _get_param_groups(
     # Distributed checkpoint requires all ranks to have the same param groups,
     # so we need to align the param groups across ranks, otherwise we may have
     # runtime error when loading the checkpoint or numerical error when resuming training.
-    params_key = list(params_map.keys())
-    gathered_params_key = [None for _ in range(torch.distributed.get_world_size())]
-    torch.distributed.all_gather_object(gathered_params_key, params_key)
-    for keys in gathered_params_key:
-        for key in keys:
-            if key not in params_key:
-                params_key.append(key)
+    def _align_param_group_keys_across_ranks(keys):
+        keys = list(keys)
+        gathered_keys = [None for _ in range(torch.distributed.get_world_size())]
+        torch.distributed.all_gather_object(gathered_keys, keys)
+        for rank_keys in gathered_keys:
+            for key in rank_keys:
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
+    params_key = _align_param_group_keys_across_ranks(params_map.keys())
 
     param_groups = []
     for key in params_key:
@@ -168,6 +201,24 @@ def _get_param_groups(
         decoupled_lr=decoupled_lr,
         decoupled_min_lr=decoupled_min_lr,
     )
+
+    # Append Muon param groups (one per unique (wd_mult, lr_mult, is_expert_parallel)).
+    # These are appended after the AdamW groups so the `assert` above is not triggered
+    # (the extra `use_muon` key would otherwise violate param_group_identifier_keys).
+    muon_params_key = _align_param_group_keys_across_ranks(muon_params_map.keys())
+    for wd_mult, _lr_mult, is_expert_parallel in muon_params_key:
+        params = muon_params_map.get((wd_mult, _lr_mult, is_expert_parallel), [])
+        muon_group = {
+            'params': params,
+            'wd_mult': wd_mult,
+            'lr_mult': _lr_mult,
+            'is_expert_parallel': is_expert_parallel,
+            'is_decoupled_lr': False,
+            'use_muon': True,
+            'max_lr': lr,
+            'min_lr': min_lr,
+        }
+        param_groups.append(muon_group)
 
     return param_groups
 
@@ -255,6 +306,7 @@ def _get_param_groups_and_buffers(
         decoupled_lr=config.decoupled_lr,
         decoupled_min_lr=config.decoupled_min_lr,
         default_skip_embedding_weight_decay=default_skip_embedding_weight_decay,
+        use_muon=(config.optimizer == 'muon'),
     )
     param_groups = list(filter(filter_fn, param_groups))
     buffers = {}
@@ -391,6 +443,28 @@ def _get_megatron_optimizer_based_on_param_groups(
                 momentum=config.sgd_momentum,
             )
             init_state_fn = None
+        elif config.optimizer == 'muon':
+            optimizer = Muon(
+                param_groups,
+                lr=config.lr,
+                weight_decay=config.weight_decay,
+                matched_adamw_rms=config.muon_matched_adamw_rms,
+                momentum=config.muon_momentum,
+                nesterov=config.muon_nesterov,
+                ns_steps=config.muon_ns_steps,
+                adamw_betas=(config.adam_beta1, config.adam_beta2),
+                adamw_eps=config.adam_eps,
+            )
+
+            def init_state_fn(opt, config=None):
+                for group in opt.param_groups:
+                    for p in group['params']:
+                        if len(opt.state[p]) == 0:
+                            if config is None or not config.use_precision_aware_optimizer:
+                                opt.state[p]['exp_avg'] = torch.zeros_like(p.data)
+                                opt.state[p]['exp_avg_sq'] = torch.zeros_like(p.data)
+                            else:
+                                opt.initialize_state(p)
         else:
             raise Exception('{} optimizer is not supported.'.format(config.optimizer))
     else:

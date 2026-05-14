@@ -119,6 +119,19 @@ class OptimizerConfig:
     sgd_momentum: float = 0.9
     """Momentum factor for SGD optimizer."""
 
+    # Muon.
+    muon_momentum: float = 0.95
+    """Momentum factor for Muon optimizer."""
+
+    muon_nesterov: bool = True
+    """Whether to use Nesterov-style momentum in the internal SGD of Muon."""
+
+    muon_ns_steps: int = 5
+    """Number of Newton-Schulz iteration steps for Muon."""
+
+    muon_matched_adamw_rms: float = 0.2
+    """The AdamW update RMS that Muon is designed to match (typically 0.2 ~ 0.4)."""
+
     #######################
     # Distributed optimizer
     #######################

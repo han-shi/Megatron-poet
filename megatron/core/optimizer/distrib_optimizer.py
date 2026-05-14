@@ -28,7 +28,9 @@ except ImportError:
         HAVE_APEX_OR_TE = False
 
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+from megatron.core.parallel_state import get_tensor_model_parallel_group
 
+from .muon import Muon, MuonDistMeta
 from .. import tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing import ShardedTensor
@@ -142,6 +144,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 sub_param_start = max(0, gbuf_world_range.start - param_world_start)
                 sub_param_range = param_local_range.normalize(sub_param_start)
                 param_range_map[param] = {
+                    "world_indexes": (param_world_start, param_world_end),
                     "gbuf_world": param_world_range,
                     "gbuf_world_in_bucket": param_world_range_in_bucket,
                     "gbuf_local": param_local_range,
@@ -313,6 +316,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         shard_float16_groups = []
         shard_fp32_groups = []
         shard_fp32_from_float16_groups = []
+        # Muon needs a per-shard-param MuonDistMeta describing the param's
+        # global-buffer placement + tp split info so it can do distributed NS.
+        dist_metas = {}
 
         # Allocate (or slice) each group's param shard.
         for group_range in opt_group_ranges:
@@ -335,7 +341,26 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                 gbuf_index, dtype, bucket_index = param_gbuf_map[model_param]
                 gbuf_range = gbuf_ranges[gbuf_index][dtype][bucket_index]
-                param_range = gbuf_range["param_map"][model_param]["param"]
+                param_gbuf_ranges = gbuf_range["param_map"][model_param]
+                param_range = param_gbuf_ranges["param"]
+
+                # Build MuonDistMeta for this model param. Safe to build for
+                # all optimizers; it is only consumed by Muon.
+                param_world_indexes = param_gbuf_ranges["world_indexes"]
+                tp_split_dim = (
+                    getattr(model_param, 'partition_dim', -1)
+                    if getattr(model_param, 'tensor_model_parallel', False)
+                    else -1
+                )
+                ns_shape = getattr(model_param, 'ns_shape', None)
+                dist_meta = MuonDistMeta(
+                    gbuf_index,
+                    bucket_index,
+                    model_param.shape,
+                    param_world_indexes,
+                    tp_split_dim,
+                    ns_shape,
+                )
 
                 # fp16, bf16 params.
                 if model_param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
@@ -396,6 +421,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     shard_float16_params_this_group.append(shard_model_param)
                     shard_fp32_from_float16_params_this_group.append(shard_main_param)
 
+                    # Muon indexes dist_metas by the sharded main param that
+                    # the inner optimizer actually sees.
+                    dist_metas[shard_main_param] = dist_meta
+
                 # fp32 params.
                 elif model_param.type() == 'torch.cuda.FloatTensor':
                     shard_model_param = model_param.view(-1)[param_range.start : param_range.end]
@@ -434,7 +463,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             shard_float16_groups,
             shard_fp32_groups,
             shard_fp32_from_float16_groups,
-        )
+        ), dist_metas
 
     def __init__(
         self,
@@ -491,8 +520,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             assert self.ddp_config == model_chunk.ddp_config
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
 
-        assert isinstance(optimizer, (Adam, HybridDeviceOptimizer)) or optimizer is None, (
-            "Only Adam and HybridDeviceOptimizer currently supported, "
+        assert isinstance(optimizer, (Adam, HybridDeviceOptimizer, Muon)) or optimizer is None, (
+            "Only Adam / HybridDeviceOptimizer / Muon currently supported, "
             "due to checkpointing requirements."
         )
 
@@ -567,11 +596,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         # Allocate main param shards.
         (
-            self.model_float16_groups,
-            self.model_fp32_groups,
-            self.shard_float16_groups,
-            self.shard_fp32_groups,
-            self.shard_fp32_from_float16_groups,
+            (
+                self.model_float16_groups,
+                self.model_fp32_groups,
+                self.shard_float16_groups,
+                self.shard_fp32_groups,
+                self.shard_fp32_from_float16_groups,
+            ),
+            dist_metas,
         ) = self._build_model_and_main_param_groups(
             self.gbuf_ranges, self.model_param_gbuf_map, self.opt_group_ranges, config
         )
@@ -583,6 +615,23 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
+
+            # Enable Muon's distributed mode now that sharded main params and
+            # the gbuf layout are known.
+            if isinstance(self.optimizer, Muon):
+                gbuf_sizes = [
+                    [
+                        (bucket.grad_data.numel(), bucket.offset)
+                        for bucket in buffer.buckets
+                    ]
+                    for buffer in self.buffers
+                ]
+                self.optimizer.enable_distributed_mode(
+                    gbuf_sizes,
+                    self.data_parallel_group,
+                    get_tensor_model_parallel_group(),
+                    dist_metas,
+                )
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
@@ -725,12 +774,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         f"Key {key} (or pre_{key}) not found in param_group {param_group}."
                     )
                 needed_groups.append(param_group[key])
+
+            # Muon appends an extra group that shares (wd_mult, lr_mult,
+            # is_expert_parallel, is_decoupled_lr) with an AdamW group, so
+            # also key on `use_muon` to keep them distinct.
+            if param_group.get('use_muon', False):
+                needed_groups.append(param_group.get('use_muon'))
+
             needed_groups = tuple(needed_groups)
             return needed_groups
 
         param_groups_map = {}
         for param_group in state_dict["optimizer"]["param_groups"]:
             needed_groups = make_needed_groups(param_group)
+            if needed_groups in param_groups_map:
+                raise ValueError(
+                    f"key {needed_groups} exists in param_groups_map, "
+                    f"modify function `make_needed_groups` to make `needed_groups` unique."
+                )
             param_groups_map[needed_groups] = param_group
         inner_state_dict = self.optimizer.state_dict()
         state_dict_param_groups = []
@@ -774,6 +835,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 "exp_avg": init_shard(self.config.exp_avg_dtype),
                                 "exp_avg_sq": init_shard(self.config.exp_avg_sq_dtype),
                             }
+                            # Muon internally uses either `muon_buffer` (muon groups)
+                            # or `adamw_exp_avg[_sq]` (adam-fallback groups). We alias
+                            # them to the same storage used by exp_avg[_sq] so
+                            # load_parameter_state writes land in the right place.
+                            if isinstance(self.optimizer, Muon):
+                                tensors["muon_buffer"] = tensors["exp_avg"]
+                                tensors["adamw_exp_avg"] = tensors["exp_avg"]
+                                tensors["adamw_exp_avg_sq"] = tensors["exp_avg_sq"]
                             if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
                                 if self.config.store_param_remainders and self.config.bf16:
                                     tensors["master_param"] = init_shard(torch.int16)
@@ -873,6 +942,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
             tensors = {"param": main_param, **optim_state}
+
+        # Normalize Muon's internal state names into the standard
+        # exp_avg / exp_avg_sq keys used by the checkpoint format.
+        if isinstance(self.optimizer, Muon):
+            use_muon = self.optimizer.param_groups[group_index].get("use_muon", False)
+            if use_muon:
+                # Muon groups only have `muon_buffer`; there is no second moment.
+                tensors["exp_avg"] = tensors.pop("muon_buffer")
+                tensors["exp_avg_sq"] = torch.zeros_like(tensors["param"])
+                tensors.pop("adamw_exp_avg", None)
+                tensors.pop("adamw_exp_avg_sq", None)
+            else:
+                tensors["exp_avg"] = tensors.pop("adamw_exp_avg")
+                tensors["exp_avg_sq"] = tensors.pop("adamw_exp_avg_sq")
+                tensors.pop("muon_buffer", None)
         return tensors
 
     def _set_main_param_and_optimizer_states(self, model_param, tensors):
@@ -903,7 +987,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
             dst_tensors = {"param": main_param, **optim_state}
+
+            # Reverse mapping for Muon: checkpoint stores exp_avg / exp_avg_sq
+            # but the optimizer state keys are muon_buffer (muon group) or
+            # adamw_exp_avg[_sq] (adam-fallback group).
+            if isinstance(self.optimizer, Muon):
+                use_muon = self.optimizer.param_groups[group_index].get("use_muon", False)
+                if use_muon:
+                    if "exp_avg" in tensors and "muon_buffer" not in tensors:
+                        tensors = {**tensors, "muon_buffer": tensors["exp_avg"]}
+                else:
+                    if "exp_avg" in tensors and "adamw_exp_avg" not in tensors:
+                        tensors = {**tensors, "adamw_exp_avg": tensors["exp_avg"]}
+                    if "exp_avg_sq" in tensors and "adamw_exp_avg_sq" not in tensors:
+                        tensors = {**tensors, "adamw_exp_avg_sq": tensors["exp_avg_sq"]}
+
             for key in dst_tensors:
+                if key not in tensors:
+                    continue
                 dst_tensors[key].copy_(tensors[key])
 
     def get_parameter_state_fs_bucket_space(self):

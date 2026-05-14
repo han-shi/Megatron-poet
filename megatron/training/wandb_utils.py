@@ -1,7 +1,11 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+import hashlib
 from pathlib import Path
 from typing import Tuple
+
+# https://github.com/wandb/wandb/blob/main/wandb/sdk/artifacts/_validators.py
+_WANDB_ARTIFACT_NAME_MAX_LEN = 128
 
 from megatron.training.global_vars import get_wandb_writer
 from megatron.training.utils import print_rank_last
@@ -14,6 +18,18 @@ def _get_wandb_artifact_tracker_filename(save_dir: str) -> Path:
 
 def _get_artifact_name_and_version(save_dir: Path, checkpoint_path: Path) -> Tuple[str, str]:
     return save_dir.stem, checkpoint_path.stem
+
+
+def _truncate_wandb_artifact_name(name: str) -> str:
+    """W&B rejects artifact names longer than 128 characters."""
+    if len(name) <= _WANDB_ARTIFACT_NAME_MAX_LEN:
+        return name
+    digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+    sep = "_"
+    keep = _WANDB_ARTIFACT_NAME_MAX_LEN - len(sep) - len(digest)
+    if keep < 1:
+        return digest[:_WANDB_ARTIFACT_NAME_MAX_LEN]
+    return f"{name[:keep]}{sep}{digest}"
 
 
 def on_save_checkpoint_success(checkpoint_path: str, tracker_filename: str, save_dir: str, iteration: int) -> None:
@@ -31,6 +47,7 @@ def on_save_checkpoint_success(checkpoint_path: str, tracker_filename: str, save
     if wandb_writer:
         metadata = {"iteration": iteration}
         artifact_name, artifact_version = _get_artifact_name_and_version(Path(save_dir), Path(checkpoint_path))
+        artifact_name = _truncate_wandb_artifact_name(artifact_name)
         artifact = wandb_writer.Artifact(artifact_name, type="model", metadata=metadata)
         # wandb's artifact.add_reference requires absolute paths
         checkpoint_path = str(Path(checkpoint_path).resolve())
@@ -55,6 +72,7 @@ def on_load_checkpoint_success(checkpoint_path: str, load_dir: str) -> None:
     if wandb_writer:
         try:
             artifact_name, artifact_version = _get_artifact_name_and_version(Path(load_dir), Path(checkpoint_path))
+            artifact_name = _truncate_wandb_artifact_name(artifact_name)
             wandb_tracker_filename = _get_wandb_artifact_tracker_filename(load_dir)
             artifact_path = ""
             if wandb_tracker_filename.is_file():

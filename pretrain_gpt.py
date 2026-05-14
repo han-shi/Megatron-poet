@@ -64,6 +64,12 @@ def _get_transformer_layer_spec(use_te, config):
         transformer_layer_spec: The transformer layer specification
     """
     args = get_args()
+    _head_dim = getattr(args, 'kv_channels', 128)
+    use_sepllm_sparse_kernel = (
+        getattr(args, 'use_sepllm_attention', False)
+        and getattr(args, 'sepllm_kernel', 'dense') != 'dense'
+        and _head_dim <= 128
+    )
     if use_te:
         return get_gpt_layer_with_transformer_engine_spec(
             args.num_experts,
@@ -74,6 +80,8 @@ def _get_transformer_layer_spec(use_te, config):
             moe_use_legacy_grouped_gemm=args.moe_use_legacy_grouped_gemm,
             qk_l2_norm=args.qk_l2_norm,
             use_kitchen=config.use_kitchen,
+            use_sepllm_sparse_kernel=use_sepllm_sparse_kernel,
+            poet_split_qkv=getattr(config, "poet_split_qkv", False),
         )
     else:
         return get_gpt_layer_local_spec(
@@ -85,6 +93,8 @@ def _get_transformer_layer_spec(use_te, config):
             moe_use_legacy_grouped_gemm=args.moe_use_legacy_grouped_gemm,
             normalization=args.normalization,
             use_kitchen=config.use_kitchen,
+            use_sepllm_sparse_kernel=use_sepllm_sparse_kernel,
+            poet_split_qkv=getattr(config, "poet_split_qkv", False),
         )
 
 
@@ -230,7 +240,10 @@ SPIKY_LOSS_FACTOR = 10
 
 
 def loss_func(
-    loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optional[GPTModel] = None
+    loss_mask: torch.Tensor,
+    output_tensor: torch.Tensor,
+    model: Optional[GPTModel] = None,
+    sepllm_attn_mask_sparsity: Optional[torch.Tensor] = None,
 ):
     """Loss function.
 
@@ -288,7 +301,14 @@ def loss_func(
     num_tokens = loss_mask.sum().clone().detach().to(torch.int)
     reporting_loss = torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])
 
-    return (loss, num_tokens, {'lm loss': reporting_loss})
+    report = {'lm loss': reporting_loss}
+    if sepllm_attn_mask_sparsity is not None:
+        # 1-dim so training_log averages like other per-step scalars (numel==1 path).
+        report['sepllm attention mask sparsity (causal)'] = sepllm_attn_mask_sparsity.view(
+            1
+        ).detach()
+
+    return (loss, num_tokens, report)
 
 
 def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = False):
@@ -309,6 +329,69 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
         tokens, labels, loss_mask, attention_mask, position_ids = get_batch(data_iterator)
     timers('batch-generator').stop()
 
+    # SepLLM sparse attention handling.
+    sepllm_attn_mask_sparsity = None
+    _use_sepllm = getattr(args, 'use_sepllm_attention', False)
+    _use_sparse_kernel = (
+        _use_sepllm
+        and getattr(args, 'sepllm_kernel', 'dense') != 'dense'
+        # Gate kept at <=128 because our Triton kernel is 3.5x slower than TE FA at
+        # D=384 (see gpt_layer_specs.py for the full explanation).
+        and getattr(args, 'kv_channels', 128) <= 128
+    )
+
+    if _use_sepllm and tokens is not None:
+        if _use_sparse_kernel:
+            # Sparse kernel path: set thread-local context (sep_mask) for
+            # SepLLMDotProductAttention; skip O(n²) dense mask construction.
+            from megatron.core.transformer.sepllm_kernels import (
+                precompute_sep_mask,
+                set_sepllm_context,
+            )
+
+            sep_ids = getattr(args, 'sepllm_separator_token_ids', [])
+            sep_mask = precompute_sep_mask(tokens, sep_ids)
+            set_sepllm_context(tokens, sep_mask)
+
+            # Lightweight sparsity estimate for logging (no O(n²) mask needed)
+            seq_len = tokens.shape[1]
+            n_sep_avg = sep_mask.float().sum(dim=1).mean()
+            init_count = getattr(args, 'sepllm_init_token_count', 3)
+            window = getattr(args, 'sepllm_local_window_size', 64)
+            avg_attend_per_query = min(init_count, seq_len) + min(window, seq_len) + n_sep_avg
+            sepllm_attn_mask_sparsity = torch.tensor(
+                [1.0 - avg_attend_per_query.item() / seq_len],
+                dtype=torch.float32,
+                device=tokens.device,
+            ).clamp(0.0, 1.0)
+        else:
+            # Dense mask path: build full [b,1,sq,sk] mask for TE FlashAttention.
+            from megatron.core.transformer.sepllm_attention import build_sepllm_attention_mask
+
+            attention_mask = build_sepllm_attention_mask(tokens, attention_mask, args)
+
+    if _use_sepllm and not _use_sparse_kernel and attention_mask is not None:
+        from megatron.core.transformer.sepllm_attention import (
+            sepllm_attention_mask_sparsity_causal,
+        )
+
+        device = attention_mask.device
+        sp = torch.zeros(1, dtype=torch.float32, device=device)
+        if tokens is not None:
+            sp[0] = sepllm_attention_mask_sparsity_causal(attention_mask)
+        if (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and parallel_state.model_parallel_is_initialized()
+            and parallel_state.get_pipeline_model_parallel_world_size() > 1
+        ):
+            torch.distributed.broadcast(
+                sp,
+                src=parallel_state.get_pipeline_model_parallel_first_rank(),
+                group=parallel_state.get_pipeline_model_parallel_group(),
+            )
+        sepllm_attn_mask_sparsity = sp
+
     with stimer:
         if args.use_legacy_models:
             output_tensor = model(tokens, position_ids, attention_mask, labels=labels)
@@ -319,14 +402,24 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
                 schedule_plan = model.build_schedule_plan(
                     tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask
                 )
-                return schedule_plan, partial(loss_func, loss_mask, model=model)
+                return schedule_plan, partial(
+                    loss_func,
+                    loss_mask,
+                    model=model,
+                    sepllm_attn_mask_sparsity=sepllm_attn_mask_sparsity,
+                )
             else:
                 output_tensor = model(
                     tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask
                 )
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
-    return output_tensor, partial(loss_func, loss_mask, model=model)
+    return output_tensor, partial(
+        loss_func,
+        loss_mask,
+        model=model,
+        sepllm_attn_mask_sparsity=sepllm_attn_mask_sparsity,
+    )
 
 
 def is_dataset_built_on_rank():
