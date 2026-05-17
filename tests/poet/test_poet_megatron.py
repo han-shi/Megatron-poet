@@ -194,6 +194,22 @@ def test_install_poet_in_model_wraps_parallel_linears(single_rank_dist):
         assert mod._poet_state.oft_R.requires_grad is True
 
 
+def test_oft_R_inherits_expert_parallel_allreduce_flag(single_rank_dist):
+    """Expert-wrapped POET params must stay in Megatron's expert-DP bucket."""
+    from megatron.core import poet_adapter
+
+    col = _make_column_parallel(64, 96)
+    # Simulate an EP-sharded expert linear: Megatron uses allreduce=False to
+    # route such params through expert-data-parallel grad/broadcast groups.
+    setattr(col.weight, "allreduce", False)
+
+    poet_adapter.install_poet_in_model(
+        col, block_size=16, normalize_weights=False, variant="poet"
+    )
+
+    assert getattr(col._poet_state.oft_R, "allreduce", True) is False
+
+
 def test_column_parallel_poet_forward_matches_upstream(single_rank_dist):
     """Wrapped ``ColumnParallelLinear.forward`` (poet variant) ≡ upstream
     POETLinear's W_eff path on the same state, at TP=1.

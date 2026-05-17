@@ -343,12 +343,13 @@ if HAS_TRITON:
         perm_out_inv: torch.Tensor,
         bsz: int,
     ) -> torch.Tensor:
+        leading_shape = x.shape[:-1]
         x = x[..., perm_in_inv]
 
-        B, S, Din = x.shape
+        Din = x.shape[-1]
         rin = Rin.size(0)
         rout = Rout.size(0)
-        N = B * S
+        N = x.numel() // Din
 
         # x @ Rin
         xb = x.view(N, rin, bsz)                 # [N, rin, b]
@@ -365,7 +366,7 @@ if HAS_TRITON:
         yb = yb_flat.view(N, rout, bsz)          # [N, rout, b]
         yb_r = yb.transpose(0, 1)                # [rout, N, b]
         y = torch.bmm(yb_r, Rout)                # [rout, N, b]
-        y = y.transpose(0, 1).reshape(B, S, rout * bsz)
+        y = y.transpose(0, 1).reshape(*leading_shape, rout * bsz)
 
         y = y[..., perm_out]
 
@@ -384,10 +385,11 @@ if HAS_TRITON:
         b = ctx.b
         bsz = ctx.bsz
 
-        B, S, _ = g_orig.shape
+        leading_shape = g_orig.shape[:-1]
+        Dout = g_orig.shape[-1]
         rin = Rin.size(0)
         rout = Rout.size(0)
-        N = B * S
+        N = g_orig.numel() // Dout
 
         # Recompute the permuted x from saved original
         g = g_orig[..., perm_out_inv]
@@ -430,7 +432,7 @@ if HAS_TRITON:
         # --- Phase 4: grad_x ---
         g_xb_r = torch.bmm(g_xR_3, Rin.transpose(1, 2))
         del g_xR, g_xR_3
-        grad_x = g_xb_r.transpose(0, 1).reshape(B, S, rin * bsz)
+        grad_x = g_xb_r.transpose(0, 1).reshape(*leading_shape, rin * bsz)
         del g_xb_r
 
         # Un-permute gradient back to original x's coordinate system
@@ -440,10 +442,8 @@ if HAS_TRITON:
 
     @chain_layer_checkpoint_mem_o2.register_fake
     def _(x, Rin, W, b, Rout, perm_in_inv, perm_in, perm_out, perm_out_inv, bsz):
-        B, S, Din = x.shape
-        rout = Rout.size(0)
         Dout, Din = W.shape
-        y = x.new_empty((B, S, Dout), device=x.device, dtype=x.dtype)
+        y = x.new_empty((*x.shape[:-1], Dout), device=x.device, dtype=x.dtype)
         return y
 
     torch.library.register_autograd(
@@ -587,12 +587,13 @@ if HAS_TRITON:
         perm_out_inv: torch.Tensor,
         bsz: int,
     ) -> torch.Tensor:
+        leading_shape = x.shape[:-1]
         x = x[..., perm_in_inv]
         
-        B, S, Din = x.shape
+        Din = x.shape[-1]
         rin = Rin.size(0)
         rout = Rout.size(0)
-        N = B * S
+        N = x.numel() // Din
 
         # Dequantize weight on-the-fly
         W = W_q.to(x.dtype).reshape(-1, group_size)
@@ -614,7 +615,7 @@ if HAS_TRITON:
         yb = yb_flat.view(N, rout, bsz)          # [N, rout, b]
         yb_r = yb.transpose(0, 1)                # [rout, N, b]
         y = torch.bmm(yb_r, Rout)                # [rout, N, b]
-        y = y.transpose(0, 1).reshape(B, S, rout * bsz)
+        y = y.transpose(0, 1).reshape(*leading_shape, rout * bsz)
 
         y = y[..., perm_out]
 
@@ -639,10 +640,11 @@ if HAS_TRITON:
         b = ctx.b
         bsz = ctx.bsz
 
-        B, S, _ = g_orig.shape
+        leading_shape = g_orig.shape[:-1]
+        Dout = g_orig.shape[-1]
         rin = Rin.size(0)
         rout = Rout.size(0)
-        N = B * S
+        N = g_orig.numel() // Dout
 
         # Dequantize weight on-the-fly
         W = W_q.to(g_orig.dtype).reshape(-1, group_size)
@@ -689,7 +691,7 @@ if HAS_TRITON:
         # --- Phase 4: grad_x ---
         g_xb_r = torch.bmm(g_xR_3, Rin.transpose(1, 2))
         del g_xR, g_xR_3
-        grad_x = g_xb_r.transpose(0, 1).reshape(B, S, rin * bsz)
+        grad_x = g_xb_r.transpose(0, 1).reshape(*leading_shape, rin * bsz)
         del g_xb_r
 
         grad_x = grad_x[..., perm_in]
@@ -700,10 +702,8 @@ if HAS_TRITON:
 
     @chain_layer_checkpoint_mem_o2_q8.register_fake
     def _(x, Rin, W_q, W_scales, W_zeros, group_size, b, Rout, perm_in_inv, perm_in, perm_out, perm_out_inv, bsz):
-        B, S, Din = x.shape
-        rout = Rout.size(0)
         Dout, Din = W_q.shape
-        y = x.new_empty((B, S, Dout), device=x.device, dtype=x.dtype)
+        y = x.new_empty((*x.shape[:-1], Dout), device=x.device, dtype=x.dtype)
         return y
 
     torch.library.register_autograd(

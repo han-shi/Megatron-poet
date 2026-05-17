@@ -549,6 +549,51 @@ def test_adapter_poetx_core_matches_W_eff_on_cuda():
     )
 
 
+def test_mem_efficient_chain_accepts_arbitrary_leading_dims_on_cpu():
+    """The mem-efficient chain must handle Megatron [S, B, H] and MoE [T, H]."""
+    from poet_torch.core.triton_ops import HAS_TRITON, chain_layer_x_checkpoint_mem_o2
+
+    if not HAS_TRITON:
+        pytest.skip("memory-efficient custom op requires Triton")
+
+    block_size = 8
+    in_features = 16
+    out_features = 24
+    rin = in_features // block_size
+    rout = out_features // block_size
+
+    torch.manual_seed(37)
+    R_in = torch.eye(block_size).repeat(rin, 1, 1)
+    R_out = torch.eye(block_size).repeat(rout, 1, 1)
+    weight = torch.randn(out_features, in_features)
+    bias = torch.randn(out_features)
+    perm_in = torch.randperm(in_features).to(torch.int32)
+    perm_out = torch.randperm(out_features).to(torch.int32)
+    perm_in_inv = torch.argsort(perm_in).to(torch.int32)
+    perm_out_inv = torch.argsort(perm_out).to(torch.int32)
+
+    for shape in ((5, in_features), (7, 3, in_features)):
+        x = torch.randn(*shape)
+        y = chain_layer_x_checkpoint_mem_o2(
+            x,
+            R_in,
+            weight,
+            bias,
+            R_out,
+            perm_in_inv,
+            perm_in,
+            perm_out,
+            perm_out_inv,
+            block_size,
+        )
+        y_ref = chain_layer_x_pytorch(
+            x[..., perm_in_inv.long()], R_in, weight, bias, R_out, block_size
+        )[..., perm_out.long()]
+
+        assert y.shape == (*shape[:-1], out_features)
+        assert torch.allclose(y, y_ref, atol=1e-6, rtol=1e-6)
+
+
 @cuda_required
 def test_upstream_merge_then_reinitialize_preserves_output_on_cuda():
     """End-to-end: ``POETLinear.merge_then_reinitialize`` must preserve the

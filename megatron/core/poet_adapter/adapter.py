@@ -107,8 +107,9 @@ class PoetParallelLinearState(nn.Module):
                 device=device,
             )
         )
-        # Tell Megatron's DDP/optimizer this is a replicated param (no TP split).
-        # Without this, Megatron may complain during save/load sharding.
+        # Tell Megatron's DDP/optimizer this param is not TP-sharded.  The
+        # ``allreduce`` flag is filled in by ``_inherit_poet_parallel_attrs``
+        # after attach, because routed MoE experts must use expert-DP groups.
         setattr(self.oft_R, "sequence_parallel", False)
         setattr(self.oft_R, "allreduce", True)
         setattr(self.oft_R, "tensor_model_parallel", False)
@@ -530,6 +531,66 @@ def _get_te_linear_classes() -> Tuple[type, ...]:
     return (TELinear, TELayerNormColumnParallelLinear)
 
 
+def _inherit_poet_parallel_attrs(module: nn.Module, state: PoetParallelLinearState) -> None:
+    """Make ``oft_R`` follow the wrapped linear's Megatron parallel semantics."""
+    weight = getattr(module, "weight", None)
+    setattr(state.oft_R, "allreduce", getattr(weight, "allreduce", True))
+    setattr(state.oft_R, "sequence_parallel", False)
+    setattr(state.oft_R, "tensor_model_parallel", False)
+
+
+def _poet_uses_expert_data_parallel(module: nn.Module) -> bool:
+    """Whether this POET-wrapped module should sync over expert-DP, not dense DP."""
+    state = getattr(module, "_poet_state", None)
+    if state is not None:
+        return not getattr(state.oft_R, "allreduce", True)
+    weight = getattr(module, "weight", None)
+    return not getattr(weight, "allreduce", True)
+
+
+def _get_poet_sync_group(module: nn.Module):
+    """Return the correct DP process group for this POET-wrapped module."""
+    from megatron.core import parallel_state as mpu
+
+    if _poet_uses_expert_data_parallel(module):
+        return mpu.get_expert_data_parallel_group()
+    return mpu.get_data_parallel_group(with_context_parallel=True)
+
+
+def _get_poet_sync_group_and_src(module: nn.Module):
+    try:
+        group = _get_poet_sync_group(module)
+        src_rank = torch.distributed.get_global_rank(group, 0)
+        return group, src_rank
+    except Exception:  # pragma: no cover - tolerate uninitialized mpu in smoke tests
+        return None, None
+
+
+def _remember_group(groups: List[torch.distributed.ProcessGroup], group) -> None:
+    if group is not None and all(group is not existing for existing in groups):
+        groups.append(group)
+
+
+def _broadcast_poet_state(module: nn.Module, *, include_weight: bool = False):
+    """Broadcast one POET module over its dense-DP or expert-DP replica group."""
+    group, src_rank = _get_poet_sync_group_and_src(module)
+    if group is None:
+        return None
+
+    state = getattr(module, "_poet_state", None)
+    if state is None:
+        return group
+
+    if include_weight:
+        torch.distributed.broadcast(module.weight.data, src=src_rank, group=group)
+    torch.distributed.broadcast(state.oft_R.data, src=src_rank, group=group)
+    torch.distributed.broadcast(state.perm_in, src=src_rank, group=group)
+    torch.distributed.broadcast(state.perm_in_inv, src=src_rank, group=group)
+    torch.distributed.broadcast(state.perm_out, src=src_rank, group=group)
+    torch.distributed.broadcast(state.perm_out_inv, src=src_rank, group=group)
+    return group
+
+
 def _normalize_weight_(weight: torch.Tensor) -> None:
     """In-place row-normalize ``weight`` so that each row has unit L2 norm.
 
@@ -604,6 +665,7 @@ def _try_attach(
         dtype=weight.dtype,
         device=weight.device,
     )
+    _inherit_poet_parallel_attrs(module, state)
     # Only the poetx fast path reads this; weight-space "poet" ignores it.
     state.mem_efficient_mode = bool(mem_efficient) and variant == "poetx"
     # Register as a submodule so parameters/buffers show up in named_parameters
@@ -708,6 +770,7 @@ def _try_attach_te(
         dtype=weight.dtype,
         device=weight.device,
     )
+    _inherit_poet_parallel_attrs(module, state)
     module.add_module("_poet_state", state)
 
     # Force TE to rebuild any weight-derived state every forward. With
@@ -926,33 +989,15 @@ def install_poet_in_model(
     # No-op when distributed isn't initialized (CPU smoke tests).
     # ----------------------------------------------------------------------
     if torch.distributed.is_available() and torch.distributed.is_initialized():
-        try:
-            from megatron.core import parallel_state as mpu
-
-            dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
-            dp_src_rank = torch.distributed.get_global_rank(dp_group, 0)
-        except Exception:  # pragma: no cover - tolerate uninitialized mpu
-            dp_group = None
-            dp_src_rank = None
-
-        if dp_group is not None:
-            for name, mod in model.named_modules():
-                state = getattr(mod, "_poet_state", None)
-                if state is None:
-                    continue
-                torch.distributed.broadcast(
-                    state.perm_in, src=dp_src_rank, group=dp_group
-                )
-                torch.distributed.broadcast(
-                    state.perm_in_inv, src=dp_src_rank, group=dp_group
-                )
-                torch.distributed.broadcast(
-                    state.perm_out, src=dp_src_rank, group=dp_group
-                )
-                torch.distributed.broadcast(
-                    state.perm_out_inv, src=dp_src_rank, group=dp_group
-                )
-            torch.distributed.barrier(group=dp_group)
+        sync_groups = []
+        for _, mod in model.named_modules():
+            state = getattr(mod, "_poet_state", None)
+            if state is None:
+                continue
+            group = _broadcast_poet_state(mod, include_weight=False)
+            _remember_group(sync_groups, group)
+        for group in sync_groups:
+            torch.distributed.barrier(group=group)
 
     logger.info("POET[%s]: total wrapped layers = %d", variant, n_wrapped)
 
@@ -1063,30 +1108,17 @@ def merge_all_poet_layers(
     # ------------------------------------------------------------------
     _force_post_step_param_sync(model)
 
-    # Only rank 0 in each data-parallel + pipeline group does the merge to
-    # avoid permutation divergence *across DP ranks*; TP ranks each do their
-    # own shard so we only sync within DP / PP groups.
+    # Only rank 0 in each replica group does the merge to avoid permutation
+    # divergence across replicas; TP ranks each do their own shard.  Dense
+    # layers use the ordinary DP+CP group, while routed MoE experts must use
+    # the expert-DP group because different EP ranks own different experts.
     #
     # In practice for Megatron with `--use-distributed-optimizer` and DDP the
-    # frozen W_0 is identical across DP ranks, and oft_R is an allreduce'd
-    # parameter, so their values are already synced. The only
-    # non-deterministic piece is the new randperm; we therefore broadcast the
-    # post-merge state from rank 0 within the DP group.
+    # frozen W_0 is identical across that parameter's replica group, and
+    # oft_R is reduced over the same group. The only non-deterministic piece
+    # is the new randperm; we therefore broadcast the post-merge state from
+    # rank 0 within each module's dense-DP or expert-DP group.
     is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
-    from megatron.core import parallel_state as mpu
-
-    dp_group = None
-    dp_src_rank = None
-    if is_dist:
-        try:
-            dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
-            dp_src_rank = torch.distributed.get_global_rank(dp_group, 0)
-        except Exception:  # pragma: no cover - robust to uninitialized mpu
-            dp_group = None
-
-    dp_rank = (
-        torch.distributed.get_rank(dp_group) if dp_group is not None else 0
-    )
 
     # Why the set_stance + _dynamo.reset below:
     #
@@ -1115,32 +1147,32 @@ def merge_all_poet_layers(
     with _stance_ctx:
         model_chunks = _unwrap_model_chunks(model)
         merged_poet_params = []
+        modules_to_broadcast = []
         for chunk in model_chunks:
             for _, mod in chunk.named_modules():
                 state = getattr(mod, "_poet_state", None)
                 if state is None:
                     continue
                 merged_poet_params.append(state.oft_R)
-                if dp_rank == 0:
+                modules_to_broadcast.append(mod)
+
+                sync_group = None
+                sync_rank = 0
+                if is_dist:
+                    sync_group, _ = _get_poet_sync_group_and_src(mod)
+                    if sync_group is not None:
+                        sync_rank = torch.distributed.get_rank(sync_group)
+
+                if sync_rank == 0:
                     _merge_one_layer(mod)
 
-        if dp_group is not None:
-            for chunk in model_chunks:
-                for _, mod in chunk.named_modules():
-                    state = getattr(mod, "_poet_state", None)
-                    if state is None:
-                        continue
-                    torch.distributed.broadcast(mod.weight.data, src=dp_src_rank, group=dp_group)
-                    torch.distributed.broadcast(state.oft_R.data, src=dp_src_rank, group=dp_group)
-                    torch.distributed.broadcast(state.perm_in, src=dp_src_rank, group=dp_group)
-                    torch.distributed.broadcast(
-                        state.perm_in_inv, src=dp_src_rank, group=dp_group
-                    )
-                    torch.distributed.broadcast(state.perm_out, src=dp_src_rank, group=dp_group)
-                    torch.distributed.broadcast(
-                        state.perm_out_inv, src=dp_src_rank, group=dp_group
-                    )
-            torch.distributed.barrier(group=dp_group)
+        if is_dist:
+            sync_groups = []
+            for mod in modules_to_broadcast:
+                group = _broadcast_poet_state(mod, include_weight=True)
+                _remember_group(sync_groups, group)
+            for group in sync_groups:
+                torch.distributed.barrier(group=group)
 
     # Drop the now-stale Dynamo cache so the next forward recompiles from
     # scratch instead of failing guard checks N times in a row.
